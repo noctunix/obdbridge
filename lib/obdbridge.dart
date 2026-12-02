@@ -38,4 +38,4 @@ export 'src/obdbridge_api.g.dart'
 /// Current obdbridge package version.
 ///
 /// Kept in sync with the `version:` field in `pubspec.yaml`.
-const String obdbridgeVersion = '0.3.2';
+const String obdbridgeVersion = '0.4.0';

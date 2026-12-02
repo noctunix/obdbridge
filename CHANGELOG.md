@@ -1,3 +1,13 @@
+## 0.4.0
+
+- `ObdModuleMessage.exemptFromQuietBackoff` (default `false`): a module that
+  sets it is never held back by the quiet-module backoff, so an ECU that is
+  mostly silent but has real data in short windows keeps its planned cadence.
+  Its NO DATA answers still count towards the idle-vehicle stop. The Pigeon
+  contract grew by this field, hence the minor bump.
+- `obdbridgeVersion` exposes the library version to the host app; it had
+  stopped following `pubspec.yaml`, and a test now keeps the two equal.
+
 ## 0.3.2
 
 - Scheduler: a recurring step can no longer be starved indefinitely by
