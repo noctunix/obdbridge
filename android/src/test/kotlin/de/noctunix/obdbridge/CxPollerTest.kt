@@ -191,12 +191,15 @@ class CxPollerTest {
         untilMs: Long,
         oneShots: List<ObdStepMessage> = emptyList(),
         oneShotModules: List<ObdModuleMessage> = emptyList(),
+        readDurationMs: Long = 100L,
+        refillOneShots: Boolean = false,
     ): List<Pair<String, Long>> {
         val clock = FakeClock()
-        val transport = DelayedTransport(clock, readDurationMs = 100L)
+        val transport = DelayedTransport(clock, readDurationMs = readDurationMs)
         val session = CxCommandSession(transport, clock)
         transport.session = session
         val reads = mutableListOf<Pair<String, Long>>()
+        var pollerRef: CxPoller? = null
         val poller = CxPoller(
             session = session,
             clock = clock,
@@ -205,8 +208,14 @@ class CxPollerTest {
             setupDeadlineMs = 2000L,
             maxReadsPerSecond = 10,
             monotonicBaseNs = 0L,
-            sink = { reads.add(it.signalId to clock.now()) },
+            sink = {
+                reads.add(it.signalId to clock.now())
+                if (refillOneShots && it.signalId.startsWith("oneShot")) {
+                    pollerRef?.enqueueOneShot(oneShotModules, oneShots.filter { step -> step.signalId == it.signalId })
+                }
+            },
         )
+        pollerRef = poller
         poller.start(steps)
         if (oneShots.isNotEmpty()) poller.enqueueOneShot(oneShotModules, oneShots)
         drive(clock, maxSteps = 10_000, until = { clock.now() >= untilMs })
@@ -1155,6 +1164,44 @@ class CxPollerTest {
             listOf("R", "a1", "R", "b1", "R", "a2", "a3"),
             busyBusReadOrder(oneShots, count = 7),
         )
+    }
+
+    @Test
+    fun aLongIntervalStepStillRunsWhenShorterStepsAndOneShotsFillEverySlot() {
+        // 300 steps at 180 s start 600 ms apart, so one is due at every slot; 300 ms reads plus one
+        // refilled one-shot per slot leave the bus saturated.
+        val oneShots = (0 until 4).map { oneShotOn(moduleA, "oneShot$it", 0x3000 + it) }
+        val slow = ObdStepMessage(signalId = "slow", moduleId = "m1", command = "222FFF", responseHeader = "77A", intervalMs = 600_000L)
+        val reads = readsOverDelayedTransport(
+            listOf(slow) + longIntervalSteps(300, intervalMs = 180_000L),
+            untilMs = 1_500_000L,
+            oneShots = oneShots,
+            readDurationMs = 300L,
+            refillOneShots = true,
+        )
+        val slowReads = reads.filter { it.first == "slow" }.map { it.second }
+
+        assertTrue("the 600 s step must run again within two intervals, got $slowReads", slowReads.any { it in 600_000L..1_200_000L })
+    }
+
+    @Test
+    fun shortIntervalStepsKeepAtLeastHalfTheRecurringSlotsWhileManyLongStepsAreOverdue() {
+        // Eight 1 s steps would take 80% of the bus on their own and 50 long steps overload the rest,
+        // so overdue long steps are always waiting; shortest-first alone would give the short steps
+        // every slot.
+        val reads = readsOverDelayedTransport(
+            longIntervalSteps(50, intervalMs = 4_000L) + shortSteps(8),
+            untilMs = 60_000L,
+        )
+        val recurring = reads.filter { it.second >= 8_000L }
+        val shortShare = recurring.count { it.first.startsWith("short") }.toDouble() / recurring.size
+
+        assertTrue("short steps got only $shortShare of the recurring slots", shortShare >= 0.45)
+        assertTrue("long steps must keep getting slots, got ${1 - shortShare}", shortShare <= 0.65)
+    }
+
+    private fun shortSteps(count: Int) = (0 until count).map {
+        ObdStepMessage(signalId = "short$it", moduleId = "m1", command = "22%04X".format(0x2000 + it), responseHeader = "77A", intervalMs = 1_000L)
     }
 
     @Test

@@ -215,6 +215,10 @@ class CxPoller(
     /** One-shot reads [scheduleNext] has started since the last recurring read, capped at
      * [MAX_ONE_SHOT_RUN]. Starts exhausted so a due recurring step goes first after [start]. */
     private var oneShotsSinceRecurring = MAX_ONE_SHOT_RUN
+
+    /** True when the last recurring read was picked shortest-interval-first, so [scheduleNext]
+     * gives the next recurring slot to the most overdue entry. */
+    private var overdueSlotNext = false
     private var entries: List<Entry> = emptyList()
     private var activeModuleId: String? = null
     private val adapterSetup = AdapterSetupTracker()
@@ -240,6 +244,7 @@ class CxPoller(
      * with no other is due immediately. */
     fun start(steps: List<ObdStepMessage>) {
         forgetAdapterState()
+        overdueSlotNext = false
         val now = clock.now()
         val groupSizes = steps.groupingBy { it.intervalMs }.eachCount()
         val groupIndex = mutableMapOf<Long, Int>()
@@ -312,14 +317,18 @@ class CxPoller(
      * would have fired anyway.
      *
      * An entry is due once its effective due time (its own `nextDueAtMs`, the global rate-limit
-     * floor and any quiet-module hold) has passed. Among the due entries, the one with the
-     * shortest interval runs, and among those the one with the earliest deadline
-     * (`nextDueAtMs + intervalMs`): when many long-interval steps are due at once (every step
-     * right after [start], or a backlog whose total read time exceeds its interval), running
-     * them in release order would hold every short-interval step back for a whole round of them.
-     * Longer-interval steps only get the read budget the shorter ones leave over, so they are
-     * delayed indefinitely if shorter-interval steps alone saturate it; a plan's short-interval
-     * load must stay well below the budget.
+     * floor and any quiet-module hold) has passed. Recurring slots alternate between two rules.
+     * Shortest-first: among the due entries the one with the shortest interval runs, and among
+     * those the one with the earliest deadline (`nextDueAtMs + intervalMs`). When many
+     * long-interval steps are due at once (every step right after [start], or a backlog whose
+     * total read time exceeds its interval), running them in release order would hold every
+     * short-interval step back for a whole round of them. Overdue-first: an entry that missed a
+     * whole interval (`now - nextDueAtMs >= intervalMs`) gets the slot after every shortest-first
+     * read, the one due longest first (ties: the one that ran longest ago). A long-interval step
+     * that shortest-first alone would starve thus waits for at most about one interval plus a
+     * bounded queue of other overdue entries, while short-interval steps keep at least every
+     * other recurring slot. With no overdue entry the slot is shortest-first again. [start]
+     * resets the alternation.
      *
      * A queued one-shot step runs whenever no recurring entry is due, and otherwise after every
      * recurring read: a plan that keeps the bus busy (a long-interval backlog right after a
@@ -338,9 +347,16 @@ class CxPoller(
             earliestAllowedMs,
             moduleQuietUntilMs[entry.step.moduleId] ?: 0L,
         )
-        val next = entries
-            .filter { dueAtMs(it) <= now }
-            .minWithOrNull(compareBy({ it.step.intervalMs }, { it.nextDueAtMs + it.step.intervalMs }, { it.lastRunAtMs }))
+        val due = entries.filter { dueAtMs(it) <= now }
+        val overdue = if (overdueSlotNext) {
+            due.filter { now - it.nextDueAtMs >= it.step.intervalMs }
+                .minWithOrNull(compareBy({ it.nextDueAtMs }, { it.lastRunAtMs }))
+        } else {
+            null
+        }
+        val next = overdue ?: due.minWithOrNull(
+            compareBy({ it.step.intervalMs }, { it.nextDueAtMs + it.step.intervalMs }, { it.lastRunAtMs }),
+        )
         val head = oneShotQueue.firstOrNull()
         val sameModuleRun = oneShotsSinceRecurring < MAX_ONE_SHOT_RUN && head?.moduleId == activeModuleId
         if (head != null && now >= earliestAllowedMs && (next == null || oneShotsSinceRecurring == 0 || sameModuleRun)) {
@@ -354,6 +370,7 @@ class CxPoller(
             scheduledTask = null
             pollInFlight = true
             oneShotsSinceRecurring = 0
+            overdueSlotNext = overdue == null
             runEntry(next)
             return
         }
