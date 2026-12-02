@@ -1,3 +1,12 @@
+## 0.3.2
+
+- Scheduler: a recurring step can no longer be starved indefinitely by
+  shorter-interval steps. Slots alternate between shortest-interval-first (as
+  before, so short steps keep their cadence after a reconnect) and the entry
+  that has missed a whole interval, longest-waiting first. A step now runs at
+  most about one interval plus a bounded queue wait late, and short-interval
+  steps keep at least every other recurring slot.
+
 ## 0.3.1
 
 - `HardGuard` allows the read-only ReadDTCInformation reports `1901` and
