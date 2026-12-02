@@ -405,7 +405,7 @@ class ObdModuleMessage {
 
   /// `true` keeps this module's steps on their planned cadence however often
   /// they answer NO DATA, instead of holding the whole module back under
-  /// `ObdRecordingOptionsMessage.quietModuleBackoffMs`. For an ECU that is
+  /// `ObdLimitsMessage.quietModuleBackoffMs`. For an ECU that is
   /// mostly silent but has real data in short windows, which a hold of
   /// minutes would mostly miss. The idle-vehicle stop still counts its NO
   /// DATA answers.
