@@ -383,6 +383,7 @@ class ObdModuleMessage {
     required this.protocol,
     required this.setup,
     this.readDeadlineMs,
+    this.exemptFromQuietBackoff = false,
   });
 
   String moduleId;
@@ -402,8 +403,22 @@ class ObdModuleMessage {
   /// every module just to accommodate the one slow one.
   int? readDeadlineMs;
 
+  /// `true` keeps this module's steps on their planned cadence however often
+  /// they answer NO DATA, instead of holding the whole module back under
+  /// `ObdRecordingOptionsMessage.quietModuleBackoffMs`. For an ECU that is
+  /// mostly silent but has real data in short windows, which a hold of
+  /// minutes would mostly miss. The idle-vehicle stop still counts its NO
+  /// DATA answers.
+  bool exemptFromQuietBackoff;
+
   List<Object?> _toList() {
-    return <Object?>[moduleId, protocol, setup, readDeadlineMs];
+    return <Object?>[
+      moduleId,
+      protocol,
+      setup,
+      readDeadlineMs,
+      exemptFromQuietBackoff,
+    ];
   }
 
   Object encode() {
@@ -417,6 +432,7 @@ class ObdModuleMessage {
       protocol: result[1]! as int,
       setup: (result[2]! as List<Object?>).cast<String>(),
       readDeadlineMs: result[3] as int?,
+      exemptFromQuietBackoff: result[4]! as bool,
     );
   }
 
@@ -432,7 +448,8 @@ class ObdModuleMessage {
     return _deepEquals(moduleId, other.moduleId) &&
         _deepEquals(protocol, other.protocol) &&
         _deepEquals(setup, other.setup) &&
-        _deepEquals(readDeadlineMs, other.readDeadlineMs);
+        _deepEquals(readDeadlineMs, other.readDeadlineMs) &&
+        _deepEquals(exemptFromQuietBackoff, other.exemptFromQuietBackoff);
   }
 
   @override

@@ -56,7 +56,7 @@ class CompanionStoreTest {
     fun storedRequestWithoutOptionalFieldsRoundTrips() {
         val plain = sampleRequest().copy(
             notification = null,
-            plan = samplePlan().copy(modules = listOf(ObdModuleMessage("m2", 7, listOf("ATSP7")))),
+            plan = samplePlan().copy(modules = listOf(ObdModuleMessage("m2", 7, listOf("ATSP7"), readDeadlineMs = null, exemptFromQuietBackoff = false))),
         )
         CompanionStore(context).autoRecording = plain
 

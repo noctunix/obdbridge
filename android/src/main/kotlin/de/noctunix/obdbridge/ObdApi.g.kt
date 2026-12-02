@@ -523,7 +523,16 @@ data class ObdModuleMessage (
    * P2* past the plan's default — rather than lengthening the deadline for
    * every module just to accommodate the one slow one.
    */
-  val readDeadlineMs: Long? = null
+  val readDeadlineMs: Long? = null,
+  /**
+   * `true` keeps this module's steps on their planned cadence however often
+   * they answer NO DATA, instead of holding the whole module back under
+   * `ObdRecordingOptionsMessage.quietModuleBackoffMs`. For an ECU that is
+   * mostly silent but has real data in short windows, which a hold of
+   * minutes would mostly miss. The idle-vehicle stop still counts its NO
+   * DATA answers.
+   */
+  val exemptFromQuietBackoff: Boolean
 )
  {
   companion object {
@@ -532,7 +541,8 @@ data class ObdModuleMessage (
       val protocol = pigeonVar_list[1] as Long
       val setup = pigeonVar_list[2] as List<String>
       val readDeadlineMs = pigeonVar_list[3] as Long?
-      return ObdModuleMessage(moduleId, protocol, setup, readDeadlineMs)
+      val exemptFromQuietBackoff = pigeonVar_list[4] as Boolean
+      return ObdModuleMessage(moduleId, protocol, setup, readDeadlineMs, exemptFromQuietBackoff)
     }
   }
   fun toList(): List<Any?> {
@@ -541,6 +551,7 @@ data class ObdModuleMessage (
       protocol,
       setup,
       readDeadlineMs,
+      exemptFromQuietBackoff,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -551,7 +562,7 @@ data class ObdModuleMessage (
       return true
     }
     val other = other as ObdModuleMessage
-    return ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.protocol, other.protocol) && ObdApiPigeonUtils.deepEquals(this.setup, other.setup) && ObdApiPigeonUtils.deepEquals(this.readDeadlineMs, other.readDeadlineMs)
+    return ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.protocol, other.protocol) && ObdApiPigeonUtils.deepEquals(this.setup, other.setup) && ObdApiPigeonUtils.deepEquals(this.readDeadlineMs, other.readDeadlineMs) && ObdApiPigeonUtils.deepEquals(this.exemptFromQuietBackoff, other.exemptFromQuietBackoff)
   }
 
   override fun hashCode(): Int {
@@ -560,6 +571,7 @@ data class ObdModuleMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.protocol)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.setup)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.readDeadlineMs)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.exemptFromQuietBackoff)
     return result
   }
 }

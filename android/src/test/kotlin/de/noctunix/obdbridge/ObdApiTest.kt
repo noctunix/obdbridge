@@ -159,7 +159,7 @@ private fun testPlan(signalId: String = "hvEnergyContent", intervalMs: Long = 10
     formatVersion = 1,
     init = listOf("ATZ", "ATE0"),
     resync = listOf("ATZ", "ATE0"),
-    modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"))),
+    modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"), exemptFromQuietBackoff = false)),
     steps = listOf(step(signalId, "m1", "222AB8", "77A", intervalMs)),
     limits = limits(),
 )
@@ -285,8 +285,8 @@ class ObdApiTest {
             init = listOf("ATZ"),
             resync = listOf("ATZ"),
             modules = listOf(
-                ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710")),
-                ObdModuleMessage(moduleId = "m2", protocol = 7, setup = listOf("ATSP7", "ATSH18DA06F1")),
+                ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"), exemptFromQuietBackoff = false),
+                ObdModuleMessage(moduleId = "m2", protocol = 7, setup = listOf("ATSP7", "ATSH18DA06F1"), exemptFromQuietBackoff = false),
             ),
             steps = listOf(
                 step("hvEnergyContent", "m1", "222AB8", "77A"),
@@ -325,7 +325,7 @@ class ObdApiTest {
             formatVersion = 1,
             init = listOf("ATZ"),
             resync = listOf("ATZ"),
-            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = emptyList())),
+            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = emptyList(), exemptFromQuietBackoff = false)),
             steps = listOf(
                 step("hvEnergyContent", "m1", "222AB8", "77A", intervalMs = 0),
                 step("estimatedRangeKm", "m1", "222AB6", "77A", intervalMs = 0),
@@ -435,7 +435,7 @@ class ObdApiTest {
             // Deliberately different from `init` (an extra step) so the test can tell whether
             // the resync actually used `resync`, not a reuse of `init`.
             resync = listOf("ATZ", "ATE0", "ATL0"),
-            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"))),
+            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"), exemptFromQuietBackoff = false)),
             steps = listOf(step("hvEnergyContent", "m1", "222AB8", "77A")),
             limits = limits(),
         )
@@ -476,7 +476,7 @@ class ObdApiTest {
             formatVersion = 1,
             init = listOf("ATZ"),
             resync = listOf("ATZ"),
-            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"))),
+            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"), exemptFromQuietBackoff = false)),
             steps = listOf(
                 step("hvEnergyContent", "m1", "222AB8", "77A", intervalMs = 1000),
                 step("estimatedRangeKm", "m1", "222AB6", "77A", intervalMs = 1000),
@@ -549,7 +549,7 @@ class ObdApiTest {
             formatVersion = 1,
             init = listOf("ATZ"),
             resync = listOf("ATZ"),
-            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"))),
+            modules = listOf(ObdModuleMessage(moduleId = "m1", protocol = 6, setup = listOf("ATSP6", "ATSH710"), exemptFromQuietBackoff = false)),
             steps = listOf(step("hvEnergyContent", "m1", "222AB8", "77A")),
             limits = limits(),
         )

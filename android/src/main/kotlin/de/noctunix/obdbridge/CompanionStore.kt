@@ -368,6 +368,7 @@ internal object CompanionJson {
         put("protocol", module.protocol)
         put("setup", JSONArray(module.setup))
         module.readDeadlineMs?.let { put("readDeadlineMs", it) }
+        if (module.exemptFromQuietBackoff) put("exemptFromQuietBackoff", true)
     }
 
     private fun decodeModule(json: JSONObject) = ObdModuleMessage(
@@ -375,6 +376,7 @@ internal object CompanionJson {
         protocol = json.getLong("protocol"),
         setup = strings(json.getJSONArray("setup")),
         readDeadlineMs = if (json.has("readDeadlineMs")) json.getLong("readDeadlineMs") else null,
+        exemptFromQuietBackoff = json.optBoolean("exemptFromQuietBackoff", false),
     )
 
     private fun encodeStep(step: ObdStepMessage) = JSONObject().apply {

@@ -116,8 +116,8 @@ private fun drive(clock: FakeClock, maxSteps: Int = 50, until: () -> Boolean = {
     }
 }
 
-private val moduleA = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"))
-private val moduleB = ObdModuleMessage(moduleId = "m2", protocol = 6L, setup = listOf("ATSP6", "ATSH720"))
+private val moduleA = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"), exemptFromQuietBackoff = false)
+private val moduleB = ObdModuleMessage(moduleId = "m2", protocol = 6L, setup = listOf("ATSP6", "ATSH720"), exemptFromQuietBackoff = false)
 private val stepA = ObdStepMessage(signalId = "sigA", moduleId = "m1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
 private val stepB = ObdStepMessage(signalId = "sigB", moduleId = "m1", command = "222AF7", responseHeader = "77A", intervalMs = 1000L)
 private val oneShotStepA = ObdStepMessage(signalId = "oneShotA", moduleId = "m1", command = "222AC0", responseHeader = "77A", intervalMs = 0L)
@@ -138,6 +138,7 @@ private fun appModule(moduleId: String, requestHeader: String, responseHeader: S
     moduleId = moduleId,
     protocol = 6L,
     setup = listOf("ATSP6", "ATSH$requestHeader", "ATCRA$responseHeader", "ATFCSH$requestHeader", "ATFCSD300000", "ATFCSM1"),
+    exemptFromQuietBackoff = false,
 )
 
 private fun appModuleSetup(requestHeader: String, responseHeader: String) = appModule("", requestHeader, responseHeader).setup
@@ -159,6 +160,7 @@ class CxPollerTest {
         sink: ((CxPollExchange) -> Unit)? = null,
         oneShotQueueCapacity: Int = CxPoller.DEFAULT_ONE_SHOT_QUEUE_CAPACITY,
         quietModuleBackoffMs: Long = 0L,
+        module: ObdModuleMessage = moduleA,
     ): CxPoller {
         val transport = ScriptedTransport { command -> responses[command] }
         val session = CxCommandSession(transport, clock)
@@ -166,7 +168,7 @@ class CxPollerTest {
         return CxPoller(
             session = session,
             clock = clock,
-            modules = mapOf("m1" to moduleA),
+            modules = mapOf("m1" to module),
             deadlineMs = 2000L,
             setupDeadlineMs = 2000L,
             maxReadsPerSecond = 10,
@@ -467,6 +469,55 @@ class CxPollerTest {
             clock,
             idleVehicleStopAfterMs = 5000L,
             onIdleVehicleDetected = { idleCalls++ },
+        )
+
+        poller.start(listOf(stepA, stepB))
+        drive(clock, maxSteps = 200, until = { idleCalls > 0 })
+
+        assertEquals(1, idleCalls)
+    }
+
+    private fun readsPerStepWhileSilent(module: ObdModuleMessage, untilMs: Long): Map<String, Int> {
+        val steps = longIntervalSteps(4, 30_000L)
+        val clock = FakeClock()
+        val responses = mutableMapOf<String, String?>("ATSP6" to "OK")
+        steps.forEach { responses[it.command] = "NO DATA" }
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = buildPoller(
+            responses,
+            clock,
+            sink = { exchanges.add(it) },
+            quietModuleBackoffMs = 120_000L,
+            module = module,
+        )
+
+        poller.start(steps)
+        drive(clock, maxSteps = 2_000, until = { clock.now() >= untilMs })
+
+        return exchanges.groupingBy { it.signalId }.eachCount()
+    }
+
+    @Test
+    fun anExemptModuleKeepsItsCadenceWhileAnotherIsHeldBackForTheSameNoData() {
+        val held = readsPerStepWhileSilent(moduleA, untilMs = 600_000L)
+        val exempt = readsPerStepWhileSilent(moduleA.copy(exemptFromQuietBackoff = true), untilMs = 600_000L)
+
+        assertTrue("a plain module is held, got $held", held.values.all { it <= 6 })
+        assertTrue("an exempt module runs every 30 s, got $exempt", exempt.size == 4 && exempt.values.all { it >= 19 })
+    }
+
+    @Test
+    fun anExemptModulesNoDataStillCountsForTheIdleVehicleStop() {
+        val clock = FakeClock()
+        val responses = mutableMapOf<String, String?>("ATSP6" to "OK", "222AB8" to "NO DATA", "222AF7" to "NO DATA")
+        var idleCalls = 0
+        val poller = buildPoller(
+            responses,
+            clock,
+            idleVehicleStopAfterMs = 5000L,
+            quietModuleBackoffMs = 60_000L,
+            onIdleVehicleDetected = { idleCalls++ },
+            module = moduleA.copy(exemptFromQuietBackoff = true),
         )
 
         poller.start(listOf(stepA, stepB))
@@ -795,7 +846,7 @@ class CxPollerTest {
         // that never repeats readDeadlineMs -- exactly what happens when a generic caller builds
         // one from scratch for a module it already knows the setup for, like
         // `BridgeReadExecutor._toBridgeModule` does for every one-shot read.
-        val oneShotModuleOverride = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"))
+        val oneShotModuleOverride = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"), exemptFromQuietBackoff = false)
         val transport = object : CxCommandTransport {
             lateinit var session: CxCommandSession
 
@@ -1054,7 +1105,7 @@ class CxPollerTest {
     @Test
     fun filterAndMaskAreAlwaysSentAndInvalidateAKnownReceiveAddress() {
         val clock = FakeClock()
-        val filtered = ObdModuleMessage(moduleId = "f", protocol = 6L, setup = listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF"))
+        val filtered = ObdModuleMessage(moduleId = "f", protocol = 6L, setup = listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF"), exemptFromQuietBackoff = false)
         val app = appModule("a", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(filtered, app), clock)
         val recurring = ObdStepMessage(signalId = "r", moduleId = "f", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)

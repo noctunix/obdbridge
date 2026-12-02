@@ -163,7 +163,8 @@ class CxPoller(
      * its steps, if it has fewer) answer `NO DATA`, that module's steps are held back for this
      * long, after which a single read probes whether it answers again. An ECU that went to sleep
      * (a parked or charging vehicle) otherwise costs a full adapter timeout per planned step.
-     * `0` (the default) disables this. */
+     * `0` (the default) disables this, and a module with [ObdModuleMessage.exemptFromQuietBackoff]
+     * is never held. */
     private val quietModuleBackoffMs: Long = 0L,
 ) {
     /** [lastRunAtMs] (`-1` until the first run) breaks ties in [scheduleNext] between two due
@@ -712,7 +713,7 @@ class CxPoller(
     }
 
     private fun updateQuietModuleTracking(moduleId: String, noData: Boolean) {
-        if (quietModuleBackoffMs <= 0L) return
+        if (quietModuleBackoffMs <= 0L || modules[moduleId]?.exemptFromQuietBackoff == true) return
         if (!noData) {
             moduleNoDataStreaks.remove(moduleId)
             moduleQuietUntilMs.remove(moduleId)

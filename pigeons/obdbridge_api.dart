@@ -103,6 +103,7 @@ class ObdModuleMessage {
     required this.protocol,
     required this.setup,
     this.readDeadlineMs,
+    this.exemptFromQuietBackoff = false,
   });
 
   String moduleId;
@@ -120,6 +121,14 @@ class ObdModuleMessage {
   /// P2* past the plan's default — rather than lengthening the deadline for
   /// every module just to accommodate the one slow one.
   int? readDeadlineMs;
+
+  /// `true` keeps this module's steps on their planned cadence however often
+  /// they answer NO DATA, instead of holding the whole module back under
+  /// `ObdRecordingOptionsMessage.quietModuleBackoffMs`. For an ECU that is
+  /// mostly silent but has real data in short windows, which a hold of
+  /// minutes would mostly miss. The idle-vehicle stop still counts its NO
+  /// DATA answers.
+  bool exemptFromQuietBackoff;
 }
 
 /// One vehicle-read step: the already-policy-checked command text plus the
