@@ -329,7 +329,10 @@ class CxPoller(
      * that shortest-first alone would starve thus waits for at most about one interval plus a
      * bounded queue of other overdue entries, while short-interval steps keep at least every
      * other recurring slot. With no overdue entry the slot is shortest-first again. [start]
-     * resets the alternation.
+     * resets the alternation. A due entry whose step is [ObdStepMessage.priority] preempts both
+     * rules, the one latest relative to its interval first (ties: the one that ran longest ago),
+     * and leaves the alternation untouched: a long backlog of overdue entries would otherwise
+     * delay a core step by a multiple of its interval.
      *
      * A queued one-shot step runs whenever no recurring entry is due, and otherwise after every
      * recurring read: a plan that keeps the bus busy (a long-interval backlog right after a
@@ -349,13 +352,15 @@ class CxPoller(
             moduleQuietUntilMs[entry.step.moduleId] ?: 0L,
         )
         val due = entries.filter { dueAtMs(it) <= now }
-        val overdue = if (overdueSlotNext) {
+        val priority = due.filter { it.step.priority }
+            .maxWithOrNull(compareBy({ (now - it.nextDueAtMs).toDouble() / it.step.intervalMs }, { -it.lastRunAtMs }))
+        val overdue = if (priority == null && overdueSlotNext) {
             due.filter { now - it.nextDueAtMs >= it.step.intervalMs }
                 .minWithOrNull(compareBy({ it.nextDueAtMs }, { it.lastRunAtMs }))
         } else {
             null
         }
-        val next = overdue ?: due.minWithOrNull(
+        val next = priority ?: overdue ?: due.minWithOrNull(
             compareBy({ it.step.intervalMs }, { it.nextDueAtMs + it.step.intervalMs }, { it.lastRunAtMs }),
         )
         val head = oneShotQueue.firstOrNull()
@@ -371,7 +376,7 @@ class CxPoller(
             scheduledTask = null
             pollInFlight = true
             oneShotsSinceRecurring = 0
-            overdueSlotNext = overdue == null
+            if (priority == null) overdueSlotNext = overdue == null
             runEntry(next)
             return
         }

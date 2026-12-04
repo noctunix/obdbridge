@@ -1,3 +1,13 @@
+## Unreleased
+
+- `ObdStepMessage.priority` (default `false`): a recurring step that sets it
+  is served as soon as it is due, ahead of every non-priority step and of the
+  overdue backlog, the one latest relative to its interval first. With
+  hundreds of long-interval steps and a busy one-shot queue, a handful of core
+  steps otherwise waited several intervals behind that backlog. One-shots keep
+  their share, and plans without the flag schedule exactly as before. The
+  Pigeon contract grew by this field.
+
 ## 0.4.0
 
 - `ObdModuleMessage.exemptFromQuietBackoff` (default `false`): a module that

@@ -196,6 +196,7 @@ class CxPollerTest {
         oneShotModules: List<ObdModuleMessage> = emptyList(),
         readDurationMs: Long = 100L,
         refillOneShots: Boolean = false,
+        maxSteps: Int = 10_000,
     ): List<Pair<String, Long>> {
         val clock = FakeClock()
         val transport = DelayedTransport(clock, readDurationMs = readDurationMs)
@@ -221,7 +222,7 @@ class CxPollerTest {
         pollerRef = poller
         poller.start(steps)
         if (oneShots.isNotEmpty()) poller.enqueueOneShot(oneShotModules, oneShots)
-        drive(clock, maxSteps = 10_000, until = { clock.now() >= untilMs })
+        drive(clock, maxSteps = maxSteps, until = { clock.now() >= untilMs })
         poller.stop()
         return reads
     }
@@ -1269,5 +1270,57 @@ class CxPollerTest {
         assertTrue("no long step may starve, got $longCounts", longCounts.values.all { it >= 8 })
         assertTrue("the short step must run from the start, first read at ${shortReads.first()}", shortReads.first() <= 200L)
         assertTrue("the short step must keep its 1 s cadence, got gaps $shortGaps", shortGaps.all { it <= 1200L })
+    }
+
+    /** A saturated bus: [surveyCount] 320 s steps that are always overdue, a continuously
+     * refilled one-shot queue, and the given core steps. Returns the read times of every core
+     * step by signal id. */
+    private fun coreStepReadTimes(core: List<ObdStepMessage>, untilMs: Long): Map<String, List<Long>> {
+        val oneShots = (0 until 4).map { oneShotOn(moduleA, "oneShot$it", 0x3000 + it) }
+        val reads = readsOverDelayedTransport(
+            core + longIntervalSteps(800, intervalMs = 320_000L),
+            untilMs = untilMs,
+            oneShots = oneShots,
+            readDurationMs = 200L,
+            refillOneShots = true,
+            maxSteps = 400_000,
+        )
+        return reads.filter { r -> core.any { it.signalId == r.first } }
+            .groupBy({ it.first }, { it.second })
+    }
+
+    private fun coreStep(id: String, did: Int, intervalMs: Long, priority: Boolean) =
+        ObdStepMessage(signalId = id, moduleId = "m1", command = "22%04X".format(did), responseHeader = "77A", intervalMs = intervalMs, priority = priority)
+
+    private fun maxGapMs(times: List<Long>, untilMs: Long) = (listOf(0L) + times + untilMs).zipWithNext { a, b -> b - a }.max()
+
+    @Test
+    fun aPriorityStepIsReadWithinItsIntervalAmongManyOverdueSteps() {
+        val hour = 3_600_000L
+        val reads = coreStepReadTimes(listOf(coreStep("core600", 0x2F00, 600_000L, priority = true)), hour)
+
+        val gap = maxGapMs(reads.getValue("core600"), hour)
+        assertTrue("the 600 s priority step went unread for $gap ms", gap <= 720_000L)
+    }
+
+    @Test
+    fun priorityStepsKeepTheirCadenceAmongManyOverdueSteps() {
+        val hour = 3_600_000L
+        val core = (0 until 3).map { coreStep("core60_$it", 0x2F10 + it, 60_000L, priority = true) }
+        val reads = coreStepReadTimes(core, hour)
+
+        for (step in core) {
+            val gap = maxGapMs(reads.getValue(step.signalId), hour)
+            assertTrue("${step.signalId} went unread for $gap ms", gap <= 90_000L)
+        }
+    }
+
+    @Test
+    fun withoutThePriorityFlagACoreStepIsScheduledLikeAnyOtherStep() {
+        val hour = 3_600_000L
+        val reads = coreStepReadTimes(listOf(coreStep("core600", 0x2F00, 600_000L, priority = false)), hour)
+
+        val gap = maxGapMs(reads.getValue("core600"), hour)
+        assertTrue("without the flag the step is expected to wait behind overdue steps, gap $gap ms", gap > 720_000L)
     }
 }
