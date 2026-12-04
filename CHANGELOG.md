@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.0
 
 - `ObdStepMessage.priority` (default `false`): a recurring step that sets it
   is served as soon as it is due, ahead of every non-priority step and of the
