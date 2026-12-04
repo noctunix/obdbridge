@@ -467,6 +467,7 @@ class ObdStepMessage {
     required this.command,
     required this.responseHeader,
     required this.intervalMs,
+    this.priority = false,
   });
 
   String signalId;
@@ -480,8 +481,22 @@ class ObdStepMessage {
   /// Minimum time between two issuances of this step, milliseconds.
   int intervalMs;
 
+  /// `true` serves this recurring step as soon as it is due, ahead of every
+  /// non-priority recurring step, so a long backlog of overdue steps cannot
+  /// delay it; among due priority steps the one latest relative to its
+  /// interval goes first. Meant for a handful of core steps. Ignored for a
+  /// one-shot step.
+  bool priority;
+
   List<Object?> _toList() {
-    return <Object?>[signalId, moduleId, command, responseHeader, intervalMs];
+    return <Object?>[
+      signalId,
+      moduleId,
+      command,
+      responseHeader,
+      intervalMs,
+      priority,
+    ];
   }
 
   Object encode() {
@@ -496,6 +511,7 @@ class ObdStepMessage {
       command: result[2]! as String,
       responseHeader: result[3]! as String,
       intervalMs: result[4]! as int,
+      priority: result[5]! as bool,
     );
   }
 
@@ -512,7 +528,8 @@ class ObdStepMessage {
         _deepEquals(moduleId, other.moduleId) &&
         _deepEquals(command, other.command) &&
         _deepEquals(responseHeader, other.responseHeader) &&
-        _deepEquals(intervalMs, other.intervalMs);
+        _deepEquals(intervalMs, other.intervalMs) &&
+        _deepEquals(priority, other.priority);
   }
 
   @override

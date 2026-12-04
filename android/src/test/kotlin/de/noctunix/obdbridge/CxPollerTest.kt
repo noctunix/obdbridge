@@ -118,18 +118,19 @@ private fun drive(clock: FakeClock, maxSteps: Int = 50, until: () -> Boolean = {
 
 private val moduleA = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"), exemptFromQuietBackoff = false)
 private val moduleB = ObdModuleMessage(moduleId = "m2", protocol = 6L, setup = listOf("ATSP6", "ATSH720"), exemptFromQuietBackoff = false)
-private val stepA = ObdStepMessage(signalId = "sigA", moduleId = "m1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
-private val stepB = ObdStepMessage(signalId = "sigB", moduleId = "m1", command = "222AF7", responseHeader = "77A", intervalMs = 1000L)
-private val oneShotStepA = ObdStepMessage(signalId = "oneShotA", moduleId = "m1", command = "222AC0", responseHeader = "77A", intervalMs = 0L)
-private val oneShotStepB = ObdStepMessage(signalId = "oneShotB", moduleId = "m2", command = "222AD0", responseHeader = "720", intervalMs = 0L)
+private val stepA = ObdStepMessage(signalId = "sigA", moduleId = "m1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+private val stepB = ObdStepMessage(signalId = "sigB", moduleId = "m1", command = "222AF7", responseHeader = "77A", intervalMs = 1000L, priority = false)
+private val oneShotStepA = ObdStepMessage(signalId = "oneShotA", moduleId = "m1", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false)
+private val oneShotStepB = ObdStepMessage(signalId = "oneShotB", moduleId = "m2", command = "222AD0", responseHeader = "720", intervalMs = 0L, priority = false)
 
-private fun longIntervalSteps(count: Int, intervalMs: Long) = (0 until count).map {
+private fun longIntervalSteps(count: Int, intervalMs: Long, priority: Boolean = false) = (0 until count).map {
     ObdStepMessage(
         signalId = "long$it",
         moduleId = "m1",
         command = "22%04X".format(0x1000 + it),
         responseHeader = "77A",
         intervalMs = intervalMs,
+        priority = priority,
     )
 }
 
@@ -1037,8 +1038,8 @@ class CxPollerTest {
         val first = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val second = appModule("p2", requestHeader = "711", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(first, second), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
-        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "77A", intervalMs = 0L)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false)
 
         poller.start(listOf(recurring))
         assertEquals(appModuleSetup("710", "77A") + "222AB8", transport.writes)
@@ -1058,7 +1059,7 @@ class CxPollerTest {
         val clock = FakeClock()
         val module = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(module), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
 
         poller.start(listOf(recurring))
         poller.resetActiveModule()
@@ -1074,8 +1075,8 @@ class CxPollerTest {
         val first = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val second = appModule("p2", requestHeader = "720", responseHeader = "728")
         val (poller, transport) = setupTrackingPoller(listOf(first, second), clock, overrides = mapOf("ATCRA728" to "?"))
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
-        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "728", intervalMs = 0L)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "728", intervalMs = 0L, priority = false)
 
         poller.start(listOf(recurring))
         poller.enqueueOneShot(emptyList(), listOf(oneShot))
@@ -1092,7 +1093,7 @@ class CxPollerTest {
         val clock = FakeClock()
         val module = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(module), clock, overrides = mapOf("222AB8" to null), configureResync = true)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
 
         poller.start(listOf(recurring))
         drive(clock, until = { "ATZ" in transport.writes })
@@ -1108,8 +1109,8 @@ class CxPollerTest {
         val filtered = ObdModuleMessage(moduleId = "f", protocol = 6L, setup = listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF"), exemptFromQuietBackoff = false)
         val app = appModule("a", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(filtered, app), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "f", command = "222AB8", responseHeader = "77A", intervalMs = 1000L)
-        val oneShot = { id: String -> ObdStepMessage(signalId = id, moduleId = "a", command = "222AC0", responseHeader = "77A", intervalMs = 0L) }
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "f", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val oneShot = { id: String -> ObdStepMessage(signalId = id, moduleId = "a", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false) }
 
         poller.start(listOf(recurring))
         assertEquals(listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF", "222AB8"), transport.writes)
@@ -1153,6 +1154,7 @@ class CxPollerTest {
         command = "22%04X".format(did),
         responseHeader = "77A",
         intervalMs = 0L,
+        priority = false,
     )
 
     @Test
@@ -1222,7 +1224,7 @@ class CxPollerTest {
         // 300 steps at 180 s start 600 ms apart, so one is due at every slot; 300 ms reads plus one
         // refilled one-shot per slot leave the bus saturated.
         val oneShots = (0 until 4).map { oneShotOn(moduleA, "oneShot$it", 0x3000 + it) }
-        val slow = ObdStepMessage(signalId = "slow", moduleId = "m1", command = "222FFF", responseHeader = "77A", intervalMs = 600_000L)
+        val slow = ObdStepMessage(signalId = "slow", moduleId = "m1", command = "222FFF", responseHeader = "77A", intervalMs = 600_000L, priority = false)
         val reads = readsOverDelayedTransport(
             listOf(slow) + longIntervalSteps(300, intervalMs = 180_000L),
             untilMs = 1_500_000L,
@@ -1252,7 +1254,7 @@ class CxPollerTest {
     }
 
     private fun shortSteps(count: Int) = (0 until count).map {
-        ObdStepMessage(signalId = "short$it", moduleId = "m1", command = "22%04X".format(0x2000 + it), responseHeader = "77A", intervalMs = 1_000L)
+        ObdStepMessage(signalId = "short$it", moduleId = "m1", command = "22%04X".format(0x2000 + it), responseHeader = "77A", intervalMs = 1_000L, priority = false)
     }
 
     @Test

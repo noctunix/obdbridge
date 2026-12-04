@@ -589,7 +589,15 @@ data class ObdStepMessage (
   val command: String,
   val responseHeader: String,
   /** Minimum time between two issuances of this step, milliseconds. */
-  val intervalMs: Long
+  val intervalMs: Long,
+  /**
+   * `true` serves this recurring step as soon as it is due, ahead of every
+   * non-priority recurring step, so a long backlog of overdue steps cannot
+   * delay it; among due priority steps the one latest relative to its
+   * interval goes first. Meant for a handful of core steps. Ignored for a
+   * one-shot step.
+   */
+  val priority: Boolean
 )
  {
   companion object {
@@ -599,7 +607,8 @@ data class ObdStepMessage (
       val command = pigeonVar_list[2] as String
       val responseHeader = pigeonVar_list[3] as String
       val intervalMs = pigeonVar_list[4] as Long
-      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs)
+      val priority = pigeonVar_list[5] as Boolean
+      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs, priority)
     }
   }
   fun toList(): List<Any?> {
@@ -609,6 +618,7 @@ data class ObdStepMessage (
       command,
       responseHeader,
       intervalMs,
+      priority,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -619,7 +629,7 @@ data class ObdStepMessage (
       return true
     }
     val other = other as ObdStepMessage
-    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs)
+    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs) && ObdApiPigeonUtils.deepEquals(this.priority, other.priority)
   }
 
   override fun hashCode(): Int {
@@ -629,6 +639,7 @@ data class ObdStepMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.command)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.responseHeader)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.intervalMs)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.priority)
     return result
   }
 }

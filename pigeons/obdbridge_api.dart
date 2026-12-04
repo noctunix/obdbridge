@@ -141,6 +141,7 @@ class ObdStepMessage {
     required this.command,
     required this.responseHeader,
     required this.intervalMs,
+    this.priority = false,
   });
 
   String signalId;
@@ -150,6 +151,13 @@ class ObdStepMessage {
 
   /// Minimum time between two issuances of this step, milliseconds.
   int intervalMs;
+
+  /// `true` serves this recurring step as soon as it is due, ahead of every
+  /// non-priority recurring step, so a long backlog of overdue steps cannot
+  /// delay it; among due priority steps the one latest relative to its
+  /// interval goes first. Meant for a handful of core steps. Ignored for a
+  /// one-shot step.
+  bool priority;
 }
 
 /// What a recording does once [ObdLimitsMessage.maxConsecutiveTimeouts] is reached.

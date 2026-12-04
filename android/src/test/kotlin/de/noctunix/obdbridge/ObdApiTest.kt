@@ -127,6 +127,7 @@ private fun step(signalId: String, moduleId: String, command: String, responseHe
         command = command,
         responseHeader = responseHeader,
         intervalMs = intervalMs,
+        priority = false,
     )
 
 /** [maxReadsPerSecond] defaults high enough that `1000 / maxReadsPerSecond` (integer division)

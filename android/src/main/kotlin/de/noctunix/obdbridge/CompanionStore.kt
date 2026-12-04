@@ -385,6 +385,7 @@ internal object CompanionJson {
         put("command", step.command)
         put("responseHeader", step.responseHeader)
         put("intervalMs", step.intervalMs)
+        if (step.priority) put("priority", true)
     }
 
     private fun decodeStep(json: JSONObject) = ObdStepMessage(
@@ -393,6 +394,7 @@ internal object CompanionJson {
         command = json.getString("command"),
         responseHeader = json.getString("responseHeader"),
         intervalMs = json.getLong("intervalMs"),
+        priority = json.optBoolean("priority", false),
     )
 
     private fun encodeLimits(limits: ObdLimitsMessage) = JSONObject().apply {
