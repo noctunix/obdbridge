@@ -1,3 +1,10 @@
+## 0.5.1
+
+- `ObdStepMessage.priority` now also applies to one-shot steps: one that sets
+  it is queued behind the priority one-shots already waiting but ahead of
+  every other one, so a follow-up read that must happen within seconds no
+  longer waits behind a long discovery backlog. No contract change.
+
 ## 0.5.0
 
 - `ObdStepMessage.priority` (default `false`): a recurring step that sets it
