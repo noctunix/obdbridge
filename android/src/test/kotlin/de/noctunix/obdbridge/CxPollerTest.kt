@@ -1221,6 +1221,42 @@ class CxPollerTest {
     }
 
     @Test
+    fun priorityOneShotsOvertakeTheQueuedBacklogAndKeepTheirOwnOrder() {
+        val clock = FakeClock()
+        val transport = DelayedTransport(clock, readDurationMs = 100L)
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val reads = mutableListOf<String>()
+        val poller = CxPoller(
+            session = session,
+            clock = clock,
+            modules = mapOf("m1" to moduleA),
+            deadlineMs = 2000L,
+            setupDeadlineMs = 2000L,
+            maxReadsPerSecond = 10,
+            monotonicBaseNs = 0L,
+            sink = { reads.add(it.signalId) },
+        )
+        poller.start(longIntervalSteps(50, intervalMs = 4_000L) + stepA)
+        poller.enqueueOneShot(emptyList(), (0 until 40).map { oneShotOn(moduleA, "a$it", 0x3000 + it) })
+        drive(clock, until = { reads.size >= 5 })
+
+        val urgent = { id: String, did: Int -> oneShotOn(moduleB, id, did).copy(priority = true) }
+        poller.enqueueOneShot(listOf(moduleB), listOf(urgent("p1", 0x3101), urgent("p2", 0x3102)))
+        poller.enqueueOneShot(listOf(moduleB), listOf(urgent("q1", 0x3103)))
+        val from = reads.size
+        drive(clock, until = { "q1" in reads })
+        poller.stop()
+
+        val after = reads.drop(from)
+        val p1 = after.indexOf("p1")
+        assertTrue("p1 must run within two reads of being queued, got $after", p1 in 0..2)
+        assertEquals(listOf("p1", "p2", "q1"), after.subList(p1, p1 + 3))
+        val backlogAhead = after.take(p1).count { it.startsWith("a") }
+        assertTrue("at most the one-shot already in flight may precede p1, got $after", backlogAhead <= 1)
+    }
+
+    @Test
     fun aLongIntervalStepStillRunsWhenShorterStepsAndOneShotsFillEverySlot() {
         // 300 steps at 180 s start 600 ms apart, so one is due at every slot; 300 ms reads plus one
         // refilled one-shot per slot leave the bus saturated.

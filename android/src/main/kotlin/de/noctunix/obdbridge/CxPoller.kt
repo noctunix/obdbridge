@@ -225,7 +225,7 @@ class CxPoller(
     private val adapterSetup = AdapterSetupTracker()
     private var scheduledTask: CxScheduledTask? = null
 
-    /** Steps queued by [enqueueOneShot], read exactly once each, in FIFO order — never one timer
+    /** Steps queued by [enqueueOneShot], read exactly once each, in queue order — never one timer
      * per entry, the same single-scheduling-loop design [scheduleNext] already uses for
      * [entries]. */
     private val oneShotQueue = ArrayDeque<ObdStepMessage>()
@@ -272,16 +272,22 @@ class CxPoller(
 
     /** Appends [steps] to [oneShotQueue], merging [modules] into [oneShotModuleOverrides] first
      * so a step addressing a module this poller does not already know the setup for (or one
-     * whose setup the caller wants to override) still resolves via [moduleFor]. Rejects the
-     * whole batch, queuing none of it, once `oneShotQueue.size + steps.size` would exceed
-     * [oneShotQueueCapacity] — never a partial enqueue, never a silent drop. A call after [stop]
-     * is also rejected this way: nothing is left running here to ever read it back out. */
+     * whose setup the caller wants to override) still resolves via [moduleFor]. A
+     * [ObdStepMessage.priority] step goes behind the priority steps already queued but ahead of
+     * every other one, so a read that must follow another within seconds does not wait out a
+     * long discovery backlog. Rejects the whole batch, queuing none of it, once
+     * `oneShotQueue.size + steps.size` would exceed [oneShotQueueCapacity] — never a partial
+     * enqueue, never a silent drop. A call after [stop] is also rejected this way: nothing is
+     * left running here to ever read it back out. */
     fun enqueueOneShot(modules: List<ObdModuleMessage>, steps: List<ObdStepMessage>): ObdOneShotEnqueueResultMessage {
         if (stopped || oneShotQueue.size + steps.size > oneShotQueueCapacity) {
             return ObdOneShotEnqueueResultMessage.QUEUE_FULL
         }
         modules.forEach { oneShotModuleOverrides[it.moduleId] = it }
-        oneShotQueue.addAll(steps)
+        val (priority, ordinary) = steps.partition { it.priority }
+        val firstOrdinary = oneShotQueue.indexOfFirst { !it.priority }
+        oneShotQueue.addAll(if (firstOrdinary < 0) oneShotQueue.size else firstOrdinary, priority)
+        oneShotQueue.addAll(ordinary)
         // Picks the new work up immediately, in whatever idle time is available right now,
         // rather than waiting for a scheduled wake-up this enqueue happened to arrive before. A
         // poll already in flight picks it up from its own completion instead.
@@ -339,7 +345,8 @@ class CxPoller(
      * reconnect) would otherwise hold every queued step back until it drains, long past any
      * deadline the caller is waiting with. That first one-shot may switch module; further queued
      * steps follow it while the queue head addresses the module now active, up to
-     * [MAX_ONE_SHOT_RUN] one-shots since the recurring read, always in FIFO order. Recurring steps
+     * [MAX_ONE_SHOT_RUN] one-shots since the recurring read, always in queue order (see
+     * [enqueueOneShot] for where a priority one-shot is queued). Recurring steps
      * and one-shots rarely share a module, and every module switch costs one BLE round trip per
      * setup command. */
     private fun scheduleNext() {

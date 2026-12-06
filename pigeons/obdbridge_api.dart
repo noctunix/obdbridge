@@ -155,8 +155,9 @@ class ObdStepMessage {
   /// `true` serves this recurring step as soon as it is due, ahead of every
   /// non-priority recurring step, so a long backlog of overdue steps cannot
   /// delay it; among due priority steps the one latest relative to its
-  /// interval goes first. Meant for a handful of core steps. Ignored for a
-  /// one-shot step.
+  /// interval goes first. Meant for a handful of core steps. A one-shot step
+  /// that sets it is queued behind the priority one-shots already waiting but
+  /// ahead of every other one.
   bool priority;
 }
 
