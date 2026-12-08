@@ -411,6 +411,7 @@ class CxRecordingService : Service() {
             maxResyncCyclesBeforeGivingUp = MAX_RESYNC_CYCLES_BEFORE_GIVING_UP,
             idleVehicleStopAfterMs = plan.limits.idleVehicleStopAfterMs,
             quietModuleBackoffMs = plan.limits.quietModuleBackoffMs,
+            timingDefaults = CxPoller.timingAfterInit(plan.init),
             onConsecutiveFailuresExceeded = { stopped -> onConsecutiveFailuresExceeded(obd, stopped) },
             onIdleVehicleDetected = {
                 endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", cause = AutoEndCause.IDLE_STOP)

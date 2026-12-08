@@ -166,6 +166,10 @@ class CxPoller(
      * `0` (the default) disables this, and a module with [ObdModuleMessage.exemptFromQuietBackoff]
      * is never held. */
     private val quietModuleBackoffMs: Long = 0L,
+    /** The adapter timing (`ATAT`/`ATST`) the plan's init sequence leaves in place, see
+     * [timingAfterInit]; restored when the poller switches from a module whose setup sets its
+     * own timing to one whose setup does not. */
+    private val timingDefaults: List<String> = timingAfterInit(emptyList()),
 ) {
     /** [lastRunAtMs] (`-1` until the first run) breaks ties in [scheduleNext] between two due
      * entries whose interval and deadline come out equal, in favour of the one that ran longest
@@ -223,6 +227,13 @@ class CxPoller(
     private var entries: List<Entry> = emptyList()
     private var activeModuleId: String? = null
     private val adapterSetup = AdapterSetupTracker()
+
+    /** Whether any module sets its own timing; until one does, timing commands are never sent,
+     * so a plan without such a module runs exactly as before. */
+    private var timingManaged = modules.values.any(::setsOwnTiming)
+
+    /** The timing commands the adapter is known to hold, `null` when unknown. */
+    private var appliedTiming: List<String>? = null
     private var scheduledTask: CxScheduledTask? = null
 
     /** Steps queued by [enqueueOneShot], read exactly once each, in queue order — never one timer
@@ -284,6 +295,7 @@ class CxPoller(
             return ObdOneShotEnqueueResultMessage.QUEUE_FULL
         }
         modules.forEach { oneShotModuleOverrides[it.moduleId] = it }
+        if (modules.any(::setsOwnTiming)) timingManaged = true
         val (priority, ordinary) = steps.partition { it.priority }
         val firstOrdinary = oneShotQueue.indexOfFirst { !it.priority }
         oneShotQueue.addAll(if (firstOrdinary < 0) oneShotQueue.size else firstOrdinary, priority)
@@ -312,6 +324,7 @@ class CxPoller(
     private fun forgetAdapterState() {
         activeModuleId = null
         adapterSetup.clear()
+        appliedTiming = null
     }
 
     /** The one scheduling decision this whole class makes: whether to run a due recurring entry,
@@ -465,14 +478,38 @@ class CxPoller(
             ?: modules[moduleId]?.readDeadlineMs
             ?: deadlineMs
 
+    /** Sends [module]'s setup commands the adapter does not already hold, then — while
+     * [timingManaged] — its timing: the module's own `ATAT`/`ATST` commands, or [timingDefaults]
+     * for a module without any, unless the adapter already holds exactly those. Timing commands
+     * are kept out of [AdapterSetupTracker], which would treat them as a possible reset. */
     private fun runModuleSetup(module: ObdModuleMessage, onDone: (Boolean) -> Unit) {
-        fun runNext(from: Int) {
-            val index = (from until module.setup.size).firstOrNull { !adapterSetup.isApplied(module.setup[it]) }
-            if (index == null) {
+        val (ownTiming, addressing) = module.setup.partition(::isTimingCommand)
+        val wantedTiming = if (timingManaged) ownTiming.ifEmpty { timingDefaults } else emptyList()
+        val timing = if (wantedTiming.isEmpty() || appliedTiming == wantedTiming) emptyList() else wantedTiming
+        fun runTiming(from: Int) {
+            if (from == timing.size) {
+                if (timing.isNotEmpty()) appliedTiming = timing
                 onDone(true)
                 return
             }
-            val command = module.setup[index]
+            session.execute(timing[from], setupDeadlineMs) { result ->
+                if (stopped) return@execute
+                if (result.outcome == CxCommandOutcome.OK && result.responseText == "OK") {
+                    runTiming(from + 1)
+                } else {
+                    forgetAdapterState()
+                    onDone(false)
+                }
+            }
+        }
+        fun runNext(from: Int) {
+            val index = (from until addressing.size).firstOrNull { !adapterSetup.isApplied(addressing[it]) }
+            if (index == null) {
+                if (timing.isNotEmpty()) appliedTiming = null
+                runTiming(0)
+                return
+            }
+            val command = addressing[index]
             session.execute(command, setupDeadlineMs) { result ->
                 if (stopped) return@execute
                 if (result.outcome == CxCommandOutcome.OK && result.responseText == "OK") {
@@ -776,6 +813,28 @@ class CxPoller(
     companion object {
         const val DEFAULT_ONE_SHOT_QUEUE_CAPACITY = 4096
         const val QUIET_MODULE_NO_DATA_STREAK = 3
+
+        /** ELM327 power-on defaults: adaptive timing on (`ATAT1`), response timeout `32` hex
+         * (about 200 ms). */
+        private const val DEFAULT_ADAPTIVE_TIMING = "ATAT1"
+        private const val DEFAULT_RESPONSE_TIMEOUT = "ATST32"
+
+        private fun normalized(command: String) = command.filterNot { it.isWhitespace() }.uppercase()
+
+        private fun isTimingCommand(command: String): Boolean =
+            normalized(command).let { it.startsWith("ATAT") || it.startsWith("ATST") }
+
+        private fun setsOwnTiming(module: ObdModuleMessage) = module.setup.any(::isTimingCommand)
+
+        /** The adapter timing a reset followed by [init] leaves: [init]'s last `ATAT` and `ATST`,
+         * the ELM327 defaults for whichever it does not send. */
+        fun timingAfterInit(init: List<String>): List<String> {
+            val commands = init.map(::normalized)
+            return listOf(
+                commands.lastOrNull { it.startsWith("ATAT") } ?: DEFAULT_ADAPTIVE_TIMING,
+                commands.lastOrNull { it.startsWith("ATST") } ?: DEFAULT_RESPONSE_TIMEOUT,
+            )
+        }
 
         /** Most one-shot reads [scheduleNext] runs back to back while a recurring step is due. */
         const val MAX_ONE_SHOT_RUN = 4

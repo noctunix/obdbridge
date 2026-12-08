@@ -1004,6 +1004,7 @@ class CxPollerTest {
         clock: FakeClock,
         overrides: Map<String, String?> = emptyMap(),
         configureResync: Boolean = false,
+        timingDefaults: List<String> = CxPoller.timingAfterInit(emptyList()),
     ): Pair<CxPoller, ScriptedTransport> {
         val transport = ScriptedTransport { command ->
             when {
@@ -1023,6 +1024,7 @@ class CxPollerTest {
             setupDeadlineMs = 2000L,
             maxReadsPerSecond = 10,
             monotonicBaseNs = 0L,
+            timingDefaults = timingDefaults,
         )
         return poller to transport
     }
@@ -1053,6 +1055,70 @@ class CxPollerTest {
         from = transport.writes.size
         drive(clock, until = { transport.writes.drop(from).contains("222AB8") })
         assertEquals(listOf("ATSH710", "ATFCSH710", "222AB8"), transport.writesUntil("222AB8", from))
+    }
+
+    private fun slowModule() = appModule("t", requestHeader = "70B", responseHeader = "775").let {
+        it.copy(setup = it.setup + listOf("ATAT0", "ATST7D"))
+    }
+
+    @Test
+    fun aModuleWithItsOwnTimingGetsItAndTheNextModuleGetsTheInitTimingBack() {
+        val clock = FakeClock()
+        val normal = appModule("p1", requestHeader = "710", responseHeader = "77A")
+        val (poller, transport) = setupTrackingPoller(
+            listOf(normal),
+            clock,
+            timingDefaults = CxPoller.timingAfterInit(listOf("ATZ", "ATE0", "ATST19")),
+        )
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "t", command = "2218A0", responseHeader = "775", intervalMs = 0L, priority = false)
+
+        poller.start(listOf(recurring))
+        assertEquals("no timing before a module asks for its own", appModuleSetup("710", "77A") + "222AB8", transport.writes)
+
+        poller.enqueueOneShot(listOf(slowModule()), listOf(oneShot))
+        var from = transport.writes.size
+        drive(clock, until = { "2218A0" in transport.writes })
+        assertEquals(
+            listOf("ATSH70B", "ATCRA775", "ATFCSH70B", "ATAT0", "ATST7D", "2218A0"),
+            transport.writesUntil("2218A0", from),
+        )
+
+        from = transport.writes.size
+        drive(clock, until = { transport.writes.drop(from).contains("222AB8") })
+        assertEquals(
+            listOf("ATSH710", "ATCRA77A", "ATFCSH710", "ATAT1", "ATST19", "222AB8"),
+            transport.writesUntil("222AB8", from),
+        )
+
+        from = transport.writes.size
+        drive(clock, until = { transport.writes.drop(from).contains("222AB8") })
+        assertEquals("an unchanged module resends nothing", listOf("222AB8"), transport.writesUntil("222AB8", from))
+    }
+
+    @Test
+    fun timingIsResentAfterTheAdapterStateWasForgotten() {
+        val clock = FakeClock()
+        val normal = appModule("p1", requestHeader = "710", responseHeader = "77A")
+        val (poller, transport) = setupTrackingPoller(listOf(normal, slowModule()), clock)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+
+        poller.start(listOf(recurring))
+        assertEquals(appModuleSetup("710", "77A") + listOf("ATAT1", "ATST32", "222AB8"), transport.writes)
+
+        poller.resetActiveModule()
+        val from = transport.writes.size
+        drive(clock, until = { transport.writes.drop(from).contains("222AB8") })
+        assertEquals(
+            appModuleSetup("710", "77A") + listOf("ATAT1", "ATST32", "222AB8"),
+            transport.writesUntil("222AB8", from),
+        )
+    }
+
+    @Test
+    fun timingAfterInitTakesInitsLastTimingCommandsElseTheElmDefaults() {
+        assertEquals(listOf("ATAT1", "ATST32"), CxPoller.timingAfterInit(listOf("ATZ", "ATE0")))
+        assertEquals(listOf("ATAT2", "ATST19"), CxPoller.timingAfterInit(listOf("AT AT2", "ATST4B", "atst19")))
     }
 
     @Test

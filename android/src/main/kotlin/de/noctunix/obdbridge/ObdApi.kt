@@ -436,6 +436,7 @@ internal constructor(
                 // onResyncStepResult below, which is this bridge's one escalation path today.
                 lastQueryAtMsProvider = { current.lastLiveStateQueryAtMs },
                 onOrphaned = { onPollerOrphaned(current) },
+                timingDefaults = CxPoller.timingAfterInit(plan.init),
             )
             current.poller = poller
             current.startingLive = false
