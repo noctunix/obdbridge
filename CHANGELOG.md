@@ -1,3 +1,12 @@
+## 0.6.0
+
+- A module whose `setup` contains `ATAT`/`ATST` commands gets that adapter
+  timing whenever the poller switches to it; the next module without such
+  commands gets the timing the plan's `init` left back (its last
+  `ATAT`/`ATST`, else `ATAT1`/`ATST32`). Lets one slow ECU wait longer
+  without slowing every other read. Plans without such a module send no
+  extra commands. No contract change.
+
 ## 0.5.1
 
 - `ObdStepMessage.priority` now also applies to one-shot steps: one that sets
