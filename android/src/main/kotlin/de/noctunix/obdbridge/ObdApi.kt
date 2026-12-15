@@ -383,6 +383,10 @@ internal constructor(
     override fun linkState(): ObdLinkStateMessage = toLinkStateMessage(bleClient.currentState())
 
     override fun startLive(plan: ObdPlanMessage, callback: (Result<Boolean>) -> Unit) {
+        followUpProblem(plan.steps)?.let {
+            callback(Result.failure(IllegalArgumentException(it)))
+            return
+        }
         val current = session
         if (bleClient.currentState() !is CxLinkState.Connected || current == null || current.startingLive) {
             callback(Result.success(false))
@@ -583,6 +587,8 @@ internal constructor(
         companion?.setPresenceObservation(enabled) ?: UNSUPPORTED_COMPANION_STATUS
 
     override fun setAutoRecording(request: ObdStartRecordingRequest?) {
+        val problem = request?.let { followUpProblem(it.plan.steps) }
+        require(problem == null) { problem.orEmpty() }
         companion?.setAutoRecording(request)
     }
 
@@ -722,6 +728,10 @@ internal constructor(
         synchronized(recordingStartLock) { pendingRecordingRequest }
 
     override fun startRecording(request: ObdStartRecordingRequest, callback: (Result<Boolean>) -> Unit) {
+        followUpProblem(request.plan.steps)?.let {
+            callback(Result.failure(IllegalArgumentException(it)))
+            return
+        }
         val context = appContext
         if (context == null || bleClient.currentState() !is CxLinkState.Connected || session == null) {
             callback(Result.success(false))
@@ -753,6 +763,10 @@ internal constructor(
         steps: List<ObdStepMessage>,
         callback: (Result<ObdOneShotEnqueueResultMessage>) -> Unit,
     ) {
+        followUpProblem(steps)?.let {
+            callback(Result.failure(IllegalArgumentException(it)))
+            return
+        }
         val result = recordingOwner?.enqueueOneShot(modules, steps) ?: ObdOneShotEnqueueResultMessage.NO_ACTIVE_RECORDING
         callback(Result.success(result))
     }

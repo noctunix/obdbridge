@@ -109,14 +109,18 @@ ObdLimitsMessage _limits() => ObdLimitsMessage(
   maxBufferBytes: 1000000,
 );
 
-ObdStepMessage _step(String command, {String signalId = 'signal'}) =>
-    ObdStepMessage(
-      signalId: signalId,
-      moduleId: 'm1',
-      command: command,
-      responseHeader: '7E8',
-      intervalMs: 1000,
-    );
+ObdStepMessage _step(
+  String command, {
+  String signalId = 'signal',
+  String? followUpOf,
+}) => ObdStepMessage(
+  signalId: signalId,
+  moduleId: 'm1',
+  command: command,
+  responseHeader: '7E8',
+  intervalMs: 1000,
+  followUpOf: followUpOf,
+);
 
 ObdPlanMessage _plan({
   List<String> init = const [],
@@ -419,6 +423,128 @@ void main() {
       expect(result, ObdOneShotEnqueueResultMessage.accepted);
       expect(fake.lastEnqueuedModules, same(modules));
       expect(fake.lastEnqueuedSteps, same(steps));
+    });
+  });
+
+  _followUpGroup();
+}
+
+void _followUpGroup() {
+  group('follow-up steps', () {
+    ObdStartRecordingRequest request(List<ObdStepMessage> steps) =>
+        ObdStartRecordingRequest(
+          sessionId: 'template',
+          vehicleId: 'v1',
+          bufferFilePath: '/tmp/trips/{sessionId}.jsonl',
+          startedAtEpochMs: 0,
+          plan: _plan(steps: steps),
+          options: _options(),
+        );
+
+    final calls = <String, void Function(ObdBridge, List<ObdStepMessage>)>{
+      'startLive': (bridge, steps) => bridge.startLive(_plan(steps: steps)),
+      'startRecording': (bridge, steps) =>
+          bridge.startRecording(request(steps)),
+      'setAutoRecording': (bridge, steps) =>
+          bridge.setAutoRecording(request(steps)),
+      'enqueueOneShot': (bridge, steps) =>
+          bridge.enqueueOneShot(const [], steps),
+    };
+
+    for (final entry in calls.entries) {
+      group(entry.key, () {
+        late _FakeNativeObdApi fake;
+        late ObdBridge bridge;
+
+        setUp(() {
+          fake = _FakeNativeObdApi();
+          bridge = ObdBridge(_AllowAllPolicy(), nativeApi: fake);
+        });
+
+        test('accepts follow-ups of an ordinary step', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A0', signalId: 'probe'),
+              _step('2218A1', signalId: 'a', followUpOf: 'probe'),
+              _step('2218A2', signalId: 'b', followUpOf: 'probe'),
+            ]),
+            returnsNormally,
+          );
+        });
+
+        test('rejects a follow-up of an unknown step', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A0', signalId: 'probe'),
+              _step('2218A1', signalId: 'a', followUpOf: 'missing'),
+            ]),
+            throwsArgumentError,
+          );
+        });
+
+        test('rejects a follow-up of itself', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A1', signalId: 'a', followUpOf: 'a'),
+            ]),
+            throwsArgumentError,
+          );
+        });
+
+        test('rejects a chain of follow-ups', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A0', signalId: 'probe'),
+              _step('2218A1', signalId: 'a', followUpOf: 'probe'),
+              _step('2218A2', signalId: 'b', followUpOf: 'a'),
+            ]),
+            throwsArgumentError,
+          );
+        });
+
+        test('rejects an invalid link without reaching native', () async {
+          try {
+            entry.value(bridge, [
+              _step('2218A1', signalId: 'a', followUpOf: 'missing'),
+            ]);
+          } on ArgumentError {
+            // expected
+          }
+          expect(fake.lastStartLivePlan, isNull);
+          expect(fake.lastStartRecordingRequest, isNull);
+          expect(fake.lastEnqueuedSteps, isNull);
+          expect(fake.setAutoRecordingCalls, 0);
+        });
+      });
+    }
+
+    test('a follow-up command still passes the guards', () {
+      final bridge = ObdBridge(
+        _AllowAllPolicy(),
+        nativeApi: _FakeNativeObdApi(),
+      );
+
+      final exception = _expectRejection(
+        () => bridge.startLive(
+          _plan(
+            steps: [
+              _step('2218A0', signalId: 'probe'),
+              _step('22F190', signalId: 'a', followUpOf: 'probe'),
+            ],
+          ),
+        ),
+      );
+      expect(exception.rejectedCommands, ['22F190']);
+    });
+
+    test('the field survives the channel encoding', () {
+      final step = _step('2218A1', signalId: 'a', followUpOf: 'probe');
+
+      expect(ObdStepMessage.decode(step.encode()), step);
+      expect(
+        ObdStepMessage.decode(_step('2218A0').encode()).followUpOf,
+        isNull,
+      );
     });
   });
 }

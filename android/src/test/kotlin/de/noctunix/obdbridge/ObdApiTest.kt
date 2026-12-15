@@ -206,6 +206,49 @@ class ObdApiTest {
         assertFalse(started)
     }
 
+    private fun planWithBadFollowUp() = testPlan().copy(
+        steps = listOf(
+            step("probe", "m1", "2218A0", "775"),
+            step("a", "m1", "2218A1", "775").copy(followUpOf = "missing"),
+        ),
+    )
+
+    @Test
+    fun startLiveRejectsAPlanWhoseFollowUpNamesNoStep() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<Boolean>? = null
+
+        api.startLive(planWithBadFollowUp()) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun startRecordingRejectsAPlanWhoseFollowUpNamesNoStep() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<Boolean>? = null
+
+        api.startRecording(sampleRequest().copy(plan = planWithBadFollowUp())) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun enqueueOneShotRejectsABatchWhoseFollowUpNamesNoStep() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<ObdOneShotEnqueueResultMessage>? = null
+
+        api.enqueueOneShot(emptyList(), planWithBadFollowUp().steps) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun setAutoRecordingRejectsAPlanWhoseFollowUpNamesNoStep() {
+        ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+            .setAutoRecording(sampleRequest().copy(plan = planWithBadFollowUp()))
+    }
+
     @Test
     fun startLiveRunsInitThenLazilyRunsAModuleSetupBeforeItsFirstRead() {
         val io = ScriptedCxBleIo().apply {

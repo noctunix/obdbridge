@@ -26,7 +26,10 @@ internal fun samplePlan() = ObdPlanMessage(
         ObdModuleMessage("m1", 6, listOf("ATSP6", "ATSH7E4"), readDeadlineMs = 3000, exemptFromQuietBackoff = true),
         ObdModuleMessage("m2", 7, listOf("ATSP7"), readDeadlineMs = null, exemptFromQuietBackoff = false),
     ),
-    steps = listOf(ObdStepMessage("soc", "m1", "220101", "7EC", 1000, false)),
+    steps = listOf(
+        ObdStepMessage("soc", "m1", "220101", "7EC", 1000, false),
+        ObdStepMessage("socDetail", "m1", "220102", "7EC", 0, true, followUpOf = "soc"),
+    ),
     limits = sampleLimits(),
 )
 

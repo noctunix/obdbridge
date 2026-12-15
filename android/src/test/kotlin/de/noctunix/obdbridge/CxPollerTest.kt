@@ -3,7 +3,10 @@ package de.noctunix.obdbridge
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
@@ -148,6 +151,9 @@ private fun appModuleSetup(requestHeader: String, responseHeader: String) = appM
  * stub in `android.jar` throws "not mocked" on a plain JVM. */
 @RunWith(RobolectricTestRunner::class)
 class CxPollerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private fun buildPoller(
         responses: MutableMap<String, String?>,
@@ -1424,5 +1430,290 @@ class CxPollerTest {
 
         val gap = maxGapMs(reads.getValue("core600"), hour)
         assertTrue("without the flag the step is expected to wait behind overdue steps, gap $gap ms", gap > 720_000L)
+    }
+
+    private val probe = ObdStepMessage(signalId = "probe", moduleId = "m1", command = "2218A0", responseHeader = "775", intervalMs = 120_000L, priority = false)
+
+    private fun followUp(signalId: String, command: String, moduleId: String = "m1") =
+        ObdStepMessage(signalId = signalId, moduleId = moduleId, command = command, responseHeader = "775", intervalMs = 1_000L, priority = false, followUpOf = "probe")
+
+    private val tp1 = followUp("tp1", "2218A1")
+    private val tp2 = followUp("tp2", "2218A2")
+    private val tp3 = followUp("tp3", "2218A3")
+
+    /** A single-frame positive answer from responder 775 to [command] carrying [payloadHex]. */
+    private fun positiveReply(command: String, payloadHex: String = "0102"): String {
+        val message = "62" + command.drop(2) + payloadHex
+        return "775" + "%02X".format(message.length / 2) + message
+    }
+
+    private fun followUpReply(responses: Map<String, String?>): (String) -> String? = { command ->
+        when {
+            command in responses -> responses[command]
+            command.startsWith("AT") -> "OK"
+            else -> positiveReply(command)
+        }
+    }
+
+    private fun followUpPoller(
+        clock: FakeClock,
+        session: CxCommandSession,
+        oneShotQueueCapacity: Int = CxPoller.DEFAULT_ONE_SHOT_QUEUE_CAPACITY,
+        sink: (CxPollExchange) -> Unit,
+    ) = CxPoller(
+        session = session,
+        clock = clock,
+        modules = mapOf("m1" to moduleA, "m2" to moduleB),
+        deadlineMs = 2000L,
+        setupDeadlineMs = 2000L,
+        maxReadsPerSecond = 10,
+        monotonicBaseNs = 0L,
+        oneShotQueueCapacity = oneShotQueueCapacity,
+        sink = sink,
+    )
+
+    private class FollowUpRun(
+        val clock: FakeClock,
+        val poller: CxPoller,
+        val transport: ScriptedTransport,
+        val exchanges: MutableList<CxPollExchange>,
+    ) {
+        val reads: List<String> get() = transport.writes.filterNot { it.startsWith("AT") }
+    }
+
+    private fun followUpRun(
+        responses: Map<String, String?> = emptyMap(),
+        oneShotQueueCapacity: Int = CxPoller.DEFAULT_ONE_SHOT_QUEUE_CAPACITY,
+        onExchange: (CxPollExchange) -> Unit = {},
+    ): FollowUpRun {
+        val clock = FakeClock()
+        val transport = ScriptedTransport(followUpReply(responses))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session, oneShotQueueCapacity) {
+            exchanges.add(it)
+            onExchange(it)
+        }
+        return FollowUpRun(clock, poller, transport, exchanges)
+    }
+
+    @Test
+    fun aPositiveProbeQueuesItsFollowUpsAsPriorityOneShotsAheadOfTheBacklogInPlanOrder() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("2218A0"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session) { exchanges.add(it) }
+
+        poller.start(listOf(probe, tp1, tp2, tp3))
+        poller.enqueueOneShot(emptyList(), listOf(oneShotStepA, oneShotStepA.copy(signalId = "oneShotC", command = "222AC1")))
+        transport.release()
+        drive(clock, until = { exchanges.size >= 6 })
+        poller.stop()
+
+        assertEquals(listOf("probe", "tp1", "tp2", "tp3", "oneShotA", "oneShotC"), exchanges.map { it.signalId })
+        assertEquals(listOf(false, true, true, true, true, true), exchanges.map { it.oneShot })
+        assertEquals(listOf("2218A0", "2218A1", "2218A2", "2218A3", "222AC0", "222AC1"), transport.writes.filterNot { it.startsWith("AT") })
+        assertTrue(exchanges.all { it.transport == ObdTransportStatusMessage.OK })
+    }
+
+    @Test
+    fun aProbeAnswerThatIsNotAPositiveReplyQueuesNoFollowUps() {
+        val answers = mapOf(
+            "no data" to "NO DATA",
+            "negative response" to "775037F2231",
+            "positive without payload" to "775036218A0",
+            "positive for another identifier" to "775056218A10102",
+            "response pending only" to "775037F2278",
+            "adapter error" to "CAN ERROR",
+            "timeout" to null,
+        )
+        for ((name, answer) in answers) {
+            val run = followUpRun(mapOf("2218A0" to answer))
+
+            run.poller.start(listOf(probe, tp1, tp2, tp3))
+            drive(run.clock, maxSteps = 200, until = { run.clock.now() >= 300_000L })
+            run.poller.stop()
+
+            assertEquals("$name: only the probe may be read", listOf("2218A0"), run.reads.distinct())
+            assertEquals("$name: nothing queued", 0, run.poller.oneShotQueueDepth)
+        }
+    }
+
+    @Test
+    fun followUpsNeverRunOnTheirOwnSchedule() {
+        val run = followUpRun(mapOf("2218A0" to "NO DATA"))
+
+        run.poller.start(listOf(probe, tp1, tp2))
+        drive(run.clock, maxSteps = 500, until = { run.clock.now() >= 1_200_000L })
+        run.poller.stop()
+
+        assertTrue("the probe must have run repeatedly", run.reads.count { it == "2218A0" } >= 5)
+        assertEquals(listOf("2218A0"), run.reads.distinct())
+    }
+
+    @Test
+    fun aFollowUpAlreadyWaitingIsNotQueuedASecondTime() {
+        val run = followUpRun()
+        val shortProbe = probe.copy(intervalMs = 100L)
+        val onOtherModule = followUp("tp2", "2218A2", moduleId = "m2")
+
+        run.poller.start(listOf(shortProbe, tp1, onOtherModule))
+        drive(run.clock, until = { run.exchanges.count { it.signalId == "probe" } == 2 })
+
+        assertEquals("tp2 still waits behind the second probe, tp1 is queued again", 2, run.poller.oneShotQueueDepth)
+        drive(run.clock, until = { run.exchanges.size >= 4 })
+        run.poller.stop()
+        assertEquals(listOf("probe", "tp1", "probe", "tp2"), run.exchanges.take(4).map { it.signalId })
+    }
+
+    @Test
+    fun aPositiveOneShotProbeQueuesItsFollowUpsAheadOfTheOtherQueuedOneShots() {
+        val run = followUpRun()
+        val oneShotProbe = probe.copy(intervalMs = 0L)
+
+        run.poller.start(emptyList())
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotProbe, oneShotStepA, tp1, tp2))
+        drive(run.clock, until = { run.exchanges.size >= 4 })
+        run.poller.stop()
+
+        assertEquals(listOf("probe", "tp1", "tp2", "oneShotA"), run.exchanges.map { it.signalId })
+        assertTrue(run.exchanges.all { it.oneShot })
+    }
+
+    @Test
+    fun aOneShotProbeWithoutAPositiveReplyReportsItsBatchFollowUpsCancelledAtOnce() {
+        val answers = mapOf(
+            "no data" to "NO DATA",
+            "negative response" to "775037F2231",
+            "timeout" to null,
+        )
+        for ((name, answer) in answers) {
+            val run = followUpRun(mapOf("2218A0" to answer))
+
+            run.poller.start(emptyList())
+            run.poller.enqueueOneShot(emptyList(), listOf(probe.copy(intervalMs = 0L), tp1, tp2))
+            drive(run.clock, maxSteps = 100, until = { run.exchanges.size >= 3 })
+            run.poller.stop()
+
+            assertEquals("$name: only the probe is read", listOf("2218A0"), run.reads)
+            assertEquals("$name: one result each", listOf("probe", "tp1", "tp2"), run.exchanges.map { it.signalId })
+            assertEquals(
+                "$name: follow-ups cancelled",
+                listOf(ObdTransportStatusMessage.CANCELLED, ObdTransportStatusMessage.CANCELLED),
+                run.exchanges.drop(1).map { it.transport },
+            )
+            assertTrue(run.exchanges.drop(1).all { it.oneShot && it.responseText == null && it.rawBytes.isEmpty() })
+        }
+    }
+
+    @Test
+    fun aOneShotProbeWhoseModuleSetupFailsReportsItsBatchFollowUpsCancelled() {
+        val run = followUpRun(mapOf("ATSH720" to "?"))
+
+        run.poller.start(emptyList())
+        run.poller.enqueueOneShot(emptyList(), listOf(probe.copy(intervalMs = 0L, moduleId = "m2"), tp1))
+
+        assertEquals(
+            listOf("probe" to ObdTransportStatusMessage.WRITE_FAILED, "tp1" to ObdTransportStatusMessage.CANCELLED),
+            run.exchanges.map { it.signalId to it.transport },
+        )
+        run.poller.stop()
+    }
+
+    @Test
+    fun stoppingThePollerReportsTheBatchFollowUpsOfAQueuedProbeCancelledToo() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("222AC0"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session) { exchanges.add(it) }
+
+        poller.start(listOf(oneShotStepA.copy(signalId = "held", intervalMs = 600_000L)))
+        poller.enqueueOneShot(emptyList(), listOf(probe.copy(intervalMs = 0L), tp1, tp2))
+        poller.stop()
+
+        assertEquals(listOf("probe", "tp1", "tp2"), exchanges.map { it.signalId })
+        assertTrue(exchanges.all { it.transport == ObdTransportStatusMessage.CANCELLED && it.oneShot })
+    }
+
+    @Test
+    fun followUpsOfAOneShotProbeDoNotCountAgainstTheQueueCapacity() {
+        val run = followUpRun(oneShotQueueCapacity = 1)
+
+        run.poller.start(emptyList())
+
+        assertEquals(
+            ObdOneShotEnqueueResultMessage.ACCEPTED,
+            run.poller.enqueueOneShot(emptyList(), listOf(probe.copy(intervalMs = 0L), tp1, tp2, tp3)),
+        )
+    }
+
+    @Test
+    fun followUpsThatDoNotFitTheQueueAreReportedCancelledAndTheBacklogIsKept() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("2218A0"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session, oneShotQueueCapacity = 2) { exchanges.add(it) }
+
+        poller.start(listOf(probe, tp1, tp2, tp3))
+        poller.enqueueOneShot(emptyList(), listOf(oneShotStepA, oneShotStepA.copy(signalId = "oneShotC", command = "222AC1")))
+        transport.release()
+
+        assertEquals(2, poller.oneShotQueueDepth)
+        val dropped = exchanges.filter { it.transport == ObdTransportStatusMessage.CANCELLED }
+        assertEquals(listOf("tp1", "tp2", "tp3"), dropped.map { it.signalId })
+        assertTrue(dropped.all { it.oneShot && it.responseText == null && it.rawBytes.isEmpty() })
+
+        drive(clock, until = { exchanges.size >= 6 })
+        poller.stop()
+        assertEquals(listOf("oneShotA", "oneShotC"), exchanges.drop(4).map { it.signalId })
+    }
+
+    @Test
+    fun aFollowUpResultIsWrittenToTheBufferWithItsOwnSignalId() {
+        val file = tempFolder.newFile("followUp.jsonl")
+        val writer = CxBufferWriter(file.absolutePath, 1_000_000L)
+        writer.writeHeader("s", "fmt", "p", 1L, "tb", 0L)
+        val run = followUpRun { exchange ->
+            writer.appendExchange(
+                signalId = exchange.signalId,
+                requestStartedUtcMs = exchange.requestedAtEpochMs,
+                receivedUtcMs = exchange.receivedAtEpochMs,
+                monotonicStartNs = exchange.monotonicElapsedNs - exchange.durationNs,
+                durationNs = exchange.durationNs,
+                timebaseId = "tb",
+                rawBytes = exchange.rawBytes,
+                transport = CxRecordingService.transportWireName(exchange.transport),
+                oneShot = exchange.oneShot,
+            )
+        }
+
+        run.poller.start(listOf(probe, tp1, tp2))
+        drive(run.clock, until = { run.exchanges.size >= 3 })
+        run.poller.stop()
+        writer.close()
+
+        val lines = file.readLines().drop(1).map(::JSONObject)
+        assertEquals(listOf("probe", "tp1", "tp2"), lines.map { it.getString("signalId") })
+        assertEquals(listOf("ok", "ok", "ok"), lines.map { it.getString("transport") })
+        assertFalse(lines[0].has("oneShot"))
+        assertTrue(lines[1].getBoolean("oneShot") && lines[2].getBoolean("oneShot"))
+    }
+
+    @Test
+    fun aFollowUpIsShownByTheLiveViewLikeAPlannedStep() {
+        val run = followUpRun()
+
+        run.poller.start(listOf(probe, tp1))
+        drive(run.clock, until = { run.exchanges.size >= 2 })
+        run.poller.stop()
+
+        assertEquals(positiveReply("2218A1"), run.poller.latestSuccessful.getValue("tp1").rawResponseText)
     }
 }

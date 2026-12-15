@@ -598,7 +598,19 @@ data class ObdStepMessage (
    * that sets it is queued behind the priority one-shots already waiting but
    * ahead of every other one.
    */
-  val priority: Boolean
+  val priority: Boolean,
+  /**
+   * The `signalId` of another step of the same plan (or of the same
+   * `enqueueOneShot` batch) that makes this one a follow-up read, `null` for
+   * an ordinary step. A follow-up is never scheduled on its own: whenever
+   * the step it names completes with a positive reply (a positive UDS
+   * response carrying at least one payload byte; `NO DATA`, a negative
+   * response, a timeout or a transport error trigger nothing), every
+   * follow-up naming it is queued as a priority one-shot, in plan order, and
+   * [intervalMs] is ignored. For an ECU that answers only briefly after a
+   * probe. It must name a step that is not itself a follow-up.
+   */
+  val followUpOf: String? = null
 )
  {
   companion object {
@@ -609,7 +621,8 @@ data class ObdStepMessage (
       val responseHeader = pigeonVar_list[3] as String
       val intervalMs = pigeonVar_list[4] as Long
       val priority = pigeonVar_list[5] as Boolean
-      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs, priority)
+      val followUpOf = pigeonVar_list[6] as String?
+      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs, priority, followUpOf)
     }
   }
   fun toList(): List<Any?> {
@@ -620,6 +633,7 @@ data class ObdStepMessage (
       responseHeader,
       intervalMs,
       priority,
+      followUpOf,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -630,7 +644,7 @@ data class ObdStepMessage (
       return true
     }
     val other = other as ObdStepMessage
-    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs) && ObdApiPigeonUtils.deepEquals(this.priority, other.priority)
+    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs) && ObdApiPigeonUtils.deepEquals(this.priority, other.priority) && ObdApiPigeonUtils.deepEquals(this.followUpOf, other.followUpOf)
   }
 
   override fun hashCode(): Int {
@@ -641,6 +655,7 @@ data class ObdStepMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.responseHeader)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.intervalMs)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.priority)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.followUpOf)
     return result
   }
 }
@@ -1822,6 +1837,13 @@ interface NativeObdApi {
    * exchange (with an added `oneShot` field) and also delivered through
    * [ObdEventsApi.onOneShotResult]. The queue is cleared when the recording
    * ends.
+   *
+   * Every accepted step of [steps], follow-ups included, gets exactly one
+   * result: a follow-up whose probe in this batch does not answer positively,
+   * or that is still waiting when the recording ends, comes back
+   * `cancelled`. Follow-ups of a recurring plan step are not host-enqueued
+   * and carry no such guarantee; they are queued only after a positive reply
+   * and also surface through [ObdEventsApi.onOneShotResult].
    */
   fun enqueueOneShot(modules: List<ObdModuleMessage>, steps: List<ObdStepMessage>, callback: (Result<ObdOneShotEnqueueResultMessage>) -> Unit)
   /**

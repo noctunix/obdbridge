@@ -468,6 +468,7 @@ class ObdStepMessage {
     required this.responseHeader,
     required this.intervalMs,
     this.priority = false,
+    this.followUpOf,
   });
 
   String signalId;
@@ -489,6 +490,17 @@ class ObdStepMessage {
   /// ahead of every other one.
   bool priority;
 
+  /// The `signalId` of another step of the same plan (or of the same
+  /// `enqueueOneShot` batch) that makes this one a follow-up read, `null` for
+  /// an ordinary step. A follow-up is never scheduled on its own: whenever
+  /// the step it names completes with a positive reply (a positive UDS
+  /// response carrying at least one payload byte; `NO DATA`, a negative
+  /// response, a timeout or a transport error trigger nothing), every
+  /// follow-up naming it is queued as a priority one-shot, in plan order, and
+  /// [intervalMs] is ignored. For an ECU that answers only briefly after a
+  /// probe. It must name a step that is not itself a follow-up.
+  String? followUpOf;
+
   List<Object?> _toList() {
     return <Object?>[
       signalId,
@@ -497,6 +509,7 @@ class ObdStepMessage {
       responseHeader,
       intervalMs,
       priority,
+      followUpOf,
     ];
   }
 
@@ -513,6 +526,7 @@ class ObdStepMessage {
       responseHeader: result[3]! as String,
       intervalMs: result[4]! as int,
       priority: result[5]! as bool,
+      followUpOf: result[6] as String?,
     );
   }
 
@@ -530,7 +544,8 @@ class ObdStepMessage {
         _deepEquals(command, other.command) &&
         _deepEquals(responseHeader, other.responseHeader) &&
         _deepEquals(intervalMs, other.intervalMs) &&
-        _deepEquals(priority, other.priority);
+        _deepEquals(priority, other.priority) &&
+        _deepEquals(followUpOf, other.followUpOf);
   }
 
   @override
@@ -2121,6 +2136,13 @@ class NativeObdApi {
   /// exchange (with an added `oneShot` field) and also delivered through
   /// [ObdEventsApi.onOneShotResult]. The queue is cleared when the recording
   /// ends.
+  ///
+  /// Every accepted step of [steps], follow-ups included, gets exactly one
+  /// result: a follow-up whose probe in this batch does not answer positively,
+  /// or that is still waiting when the recording ends, comes back
+  /// `cancelled`. Follow-ups of a recurring plan step are not host-enqueued
+  /// and carry no such guarantee; they are queued only after a positive reply
+  /// and also surface through [ObdEventsApi.onOneShotResult].
   Future<ObdOneShotEnqueueResultMessage> enqueueOneShot(
     List<ObdModuleMessage> modules,
     List<ObdStepMessage> steps,

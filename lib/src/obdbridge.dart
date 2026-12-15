@@ -79,7 +79,9 @@ class ObdBridge {
   /// Checks every command [plan] carries against [policy] (via
   /// [GuardedCommandFilter]) before calling [NativeObdApi.startLive]; throws
   /// [ObdBridgeCommandRejectedException] without calling native at all if
-  /// any is rejected.
+  /// any is rejected, and [ArgumentError] if a step's
+  /// [ObdStepMessage.followUpOf] does not name a step of [plan] that is not
+  /// itself a follow-up.
   Future<bool> startLive(ObdPlanMessage plan) {
     _checkPlan(plan);
     return _native.startLive(plan);
@@ -90,9 +92,9 @@ class ObdBridge {
   Future<ObdLiveStateMessage> liveState(List<String> signalIds) =>
       _native.liveState(signalIds);
 
-  /// Checks every command [request.plan] carries against [policy], exactly
-  /// like [startLive]; throws [ObdBridgeCommandRejectedException] without
-  /// calling native at all if any is rejected.
+  /// Checks every command and follow-up link [request.plan] carries exactly
+  /// like [startLive]; throws [ObdBridgeCommandRejectedException] or
+  /// [ArgumentError] without calling native at all if any is rejected.
   Future<bool> startRecording(ObdStartRecordingRequest request) {
     _checkPlan(request.plan);
     return _native.startRecording(request);
@@ -101,9 +103,10 @@ class ObdBridge {
   /// Checks every command [modules]' setup and [steps] carry against
   /// [policy] exactly like [startLive]/[startRecording]; throws
   /// [ObdBridgeCommandRejectedException] without calling native at all if
-  /// any is rejected. Otherwise forwards to
-  /// [NativeObdApi.enqueueOneShot] — see its doc comment for what native
-  /// does with the batch.
+  /// any is rejected. A step's [ObdStepMessage.followUpOf] must name another,
+  /// non-follow-up step of [steps], otherwise this throws [ArgumentError].
+  /// Otherwise forwards to [NativeObdApi.enqueueOneShot] — see its doc
+  /// comment for what native does with the batch.
   Future<ObdOneShotEnqueueResultMessage> enqueueOneShot(
     List<ObdModuleMessage> modules,
     List<ObdStepMessage> steps,
@@ -112,6 +115,7 @@ class ObdBridge {
       ...modules.expand((module) => module.setup),
       ...steps.map((step) => step.command),
     ]);
+    _checkFollowUps(steps);
     return _native.enqueueOneShot(modules, steps);
   }
 
@@ -133,7 +137,9 @@ class ObdBridge {
   /// and throws [ObdBridgeCommandRejectedException] without calling native if
   /// any is rejected.
   ///
-  /// Throws [ArgumentError] if [request.bufferFilePath] does not contain
+  /// Throws [ArgumentError] if a step's [ObdStepMessage.followUpOf] does not
+  /// name a step of the plan that is not itself a follow-up, or if
+  /// [request.bufferFilePath] does not contain
   /// `{sessionId}`: native mints a new session id per start, and a fixed path
   /// would make every trip append to the same buffer.
   Future<void> setAutoRecording(ObdStartRecordingRequest? request) {
@@ -173,6 +179,36 @@ class ObdBridge {
       ...plan.modules.expand((module) => module.setup),
       ...plan.steps.map((step) => step.command),
     ]);
+    _checkFollowUps(plan.steps);
+  }
+
+  /// Throws [ArgumentError] unless every [ObdStepMessage.followUpOf] in
+  /// [steps] names the `signalId` of a step in [steps] that is not itself a
+  /// follow-up, which rules out unknown ids, self references and chains.
+  void _checkFollowUps(List<ObdStepMessage> steps) {
+    final ids = {for (final step in steps) step.signalId};
+    final followUpIds = {
+      for (final step in steps)
+        if (step.followUpOf != null) step.signalId,
+    };
+    for (final step in steps) {
+      final target = step.followUpOf;
+      if (target == null) continue;
+      if (!ids.contains(target)) {
+        throw ArgumentError.value(
+          target,
+          'followUpOf',
+          'step ${step.signalId} is a follow-up of unknown step',
+        );
+      }
+      if (followUpIds.contains(target)) {
+        throw ArgumentError.value(
+          target,
+          'followUpOf',
+          'step ${step.signalId} is a follow-up of a follow-up',
+        );
+      }
+    }
   }
 
   /// Runs every command in [commands] through [_filter]; throws
