@@ -1,3 +1,19 @@
+## 0.7.0
+
+- `ObdStepMessage.followUpOf` (default `null`): the `signalId` of another step
+  of the same plan or `enqueueOneShot` batch. Such a step is never scheduled
+  on its own; whenever the step it names completes with a positive UDS reply
+  (at least one payload byte after the echoed identifier), it is queued as a
+  priority one-shot, in plan order. For an ECU that answers only for a few
+  seconds after a probe: the follow-up reads now happen natively, also in a
+  recording the service started without a Flutter engine, and are buffered
+  and reported like any one-shot result. `ObdBridge` and native reject a
+  `followUpOf` that names an unknown step, itself or another follow-up.
+  Follow-ups of a plan step surface through `onOneShotResult` with
+  `oneShot: true`, so their `signalId`s must not overlap with ids the host
+  enqueues ad hoc. The Pigeon contract grew by this field, hence the minor
+  bump.
+
 ## 0.6.0
 
 - A module whose `setup` contains `ATAT`/`ATST` commands gets that adapter

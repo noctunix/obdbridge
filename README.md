@@ -271,7 +271,9 @@ result either way: an executed result written to the recording's buffer
 like any other exchange (with an added `oneShot: true` field) and also
 delivered through `ObdEventsApi.onOneShotResult`, or, if it is still
 queued when the recording stops for any reason, transport status
-`cancelled` with no raw data — never silence.
+`cancelled` with no raw data — never silence. This holds for follow-ups
+(below) that arrive inside an `enqueueOneShot` batch too; follow-ups of a
+recurring plan step are not host-enqueued, so it does not cover them.
 `ObdEventsApi.onOneShotResult` is display-only, like every other event
 this package pushes; a result is never only available that way.
 
@@ -289,6 +291,55 @@ final result = await bridge.enqueueOneShot(
   ],
 );
 ```
+
+## Follow-up reads after a positive probe
+
+An ECU that answers only briefly after a probe needs its further reads within
+seconds, which a host cannot guarantee from Dart (and not at all while a
+recording runs without a Flutter engine, e.g. after a presence start). Give
+those reads `ObdStepMessage.followUpOf: '<signalId of the probe>'`:
+
+```dart
+ObdStepMessage(signalId: 'probe', moduleId: 'ecu1', command: '2218A0', responseHeader: '775', intervalMs: 120000),
+ObdStepMessage(signalId: 'probe1', moduleId: 'ecu1', command: '2218A1', responseHeader: '775', intervalMs: 0, followUpOf: 'probe'),
+```
+
+A follow-up is never scheduled on its own. Whenever its probe completes with a
+positive reply — a positive UDS response to that request carrying at least one
+byte after the echoed identifier; `NO DATA`, a negative response, a timeout or
+a transport error trigger nothing — every follow-up naming it is queued as a
+priority one-shot, in plan order, skipping one that is already waiting. The
+probe can be a recurring step of the plan or a step of an `enqueueOneShot`
+batch that contains its follow-ups. Results are buffered with the follow-up's
+own `signalId` and `oneShot: true`, and delivered through
+`ObdEventsApi.onOneShotResult` like any one-shot result. If the queue has no
+room, the follow-ups are dropped and each is reported as `cancelled`.
+
+Follow-ups of a plan step are not host-enqueued, so the "exactly one result"
+guarantee above does not cover them: they simply do not run when the probe
+does not answer positively. Follow-ups inside an `enqueueOneShot` batch keep
+it — if their probe does not answer positively, or is still queued when the
+recording stops, each comes back `cancelled`.
+
+Things to keep in mind:
+
+- Make the probe's interval comfortably longer than the follow-ups' total read
+  time. Follow-ups are priority one-shots, so a probe that answers positively
+  again before they are done keeps re-queueing them ahead of ordinary
+  one-shots, which can then starve.
+- With a full queue, every positive probe reports its follow-ups as
+  `cancelled` for as long as the backlog lasts.
+- A module whose only recurring step is the probe enters the quiet-module
+  backoff after one `NO DATA`; set `ObdModuleMessage.exemptFromQuietBackoff`
+  for an ECU that wakes only briefly.
+- Plan follow-ups surface through `onOneShotResult` with `oneShot: true`, so
+  their `signalId`s must not overlap with ids the host enqueues ad hoc.
+
+`followUpOf` must name a step of the same plan (or batch) that is not itself a
+follow-up; `ObdBridge` throws `ArgumentError` otherwise, and native refuses
+the same plans. A reply is only recognised as positive from raw ISO-TP frames
+prefixed with the step's `responseHeader`, so the adapter must run with
+headers on (`ATH1`).
 
 ## Third-party licences
 
