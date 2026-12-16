@@ -71,15 +71,32 @@ private class FlakyTransport(var responseFor: (String) -> String?) : CxCommandTr
 }
 
 /** Answers every vehicle read only [readDurationMs] of [clock] time after it was written (module
- * setup at once), so each read occupies the bus for a while the way a real one does. */
-private class DelayedTransport(private val clock: FakeClock, private val readDurationMs: Long) : CxCommandTransport {
+ * setup at once), so each read occupies the bus for a while the way a real one does.
+ * [readDurationOf] can give a single read its own duration and [replyOf] its own answer. Keeps
+ * the request header the adapter holds, so every read can be checked against the module it was
+ * meant for. */
+private class DelayedTransport(
+    private val clock: FakeClock,
+    private val readDurationMs: Long,
+    private val readDurationOf: (String) -> Long? = { null },
+    private val replyOf: (String) -> String? = { null },
+) : CxCommandTransport {
     lateinit var session: CxCommandSession
+    val writes = mutableListOf<String>()
+
+    /** Every read with the request header it went out under and the time it was written. */
+    val readsUnderHeader = mutableListOf<Triple<String, String?, Long>>()
+    private var header: String? = null
 
     override fun write(bytes: ByteArray): Boolean {
         val command = String(bytes, Charsets.US_ASCII).removeSuffix("\r")
+        writes.add(command)
         if (command.startsWith("22")) {
-            clock.schedule(readDurationMs) { session.onNotification("62${command.drop(2)}00\r>".toByteArray()) }
+            readsUnderHeader.add(Triple(command, header, clock.now()))
+            val reply = replyOf(command) ?: "62${command.drop(2)}00"
+            clock.schedule(readDurationOf(command) ?: readDurationMs) { session.onNotification("$reply\r>".toByteArray()) }
         } else {
+            if (command.startsWith("ATSH")) header = command.removePrefix("ATSH")
             session.onNotification("OK\r>".toByteArray())
         }
         return true
@@ -618,9 +635,24 @@ class CxPollerTest {
         drive(clock, maxSteps = 200, until = { readAt.size >= 8 })
 
         // With only two steps, both answering NO DATA once already makes the module quiet; from
-        // then on a single probe per backoff instead of both steps every second. stepB starts half
-        // an interval after stepA, the two sharing one interval.
-        assertEquals(listOf(0L, 500L, 60_500L, 120_500L, 180_500L, 240_500L, 300_500L, 360_500L), readAt)
+        // then on a single probe per backoff instead of both steps every second. stepB shares
+        // stepA's module and interval, so it starts with it and is read right behind it.
+        assertEquals(listOf(0L, 100L, 60_100L, 120_100L, 180_100L, 240_100L, 300_100L, 360_100L), readAt)
+    }
+
+    @Test
+    fun aSilentModuleIsHeldAfterThreeNoDataReadsOfOneVisitNotAfterAllItsSteps() {
+        val steps = longIntervalSteps(5, 30_000L)
+        val clock = FakeClock()
+        val responses = mutableMapOf<String, String?>("ATSP6" to "OK")
+        steps.forEach { responses[it.command] = "NO DATA" }
+        val readAt = mutableListOf<Long>()
+        val poller = buildPoller(responses, clock, sink = { readAt.add(clock.now()) }, quietModuleBackoffMs = 120_000L)
+
+        poller.start(steps)
+        drive(clock, maxSteps = 200, until = { readAt.size >= 5 })
+
+        assertEquals(listOf(0L, 100L, 200L, 120_200L, 240_200L), readAt)
     }
 
     @Test
@@ -1009,18 +1041,809 @@ class CxPollerTest {
 
         assertTrue("the short step must not wait for every long step, first read at ${shortReads.first()}", shortReads.first() <= 200L)
         assertTrue("the short step must keep its 1 s cadence, got gaps $gaps", gaps.all { it <= 1200L })
-        assertEquals("every long step is still read once", 50, reads.count { it.first.startsWith("long") })
+        val longReads = reads.filter { it.first.startsWith("long") }.groupBy({ it.first }, { it.second })
+        assertEquals("every long step is still read", 50, longReads.size)
+        // The last chunk's visit may take steps of the first chunk along, a little before they are
+        // due again.
+        assertTrue(
+            "a second read comes at most the lookahead before the interval is over, got $longReads",
+            longReads.values.all { it.size == 1 || (it.size == 2 && it[1] - it[0] >= 55_000L) },
+        )
     }
 
     @Test
-    fun stepsSharingAnIntervalStartSpreadAcrossItInsteadOfAllAtOnce() {
+    fun stepsOfOneModuleSharingAnIntervalStartTogether() {
         val reads = readsOverDelayedTransport(longIntervalSteps(4, intervalMs = 4_000L), untilMs = 3_900L)
 
         assertEquals(
-            listOf("long0" to 100L, "long1" to 1_100L, "long2" to 2_100L, "long3" to 3_100L),
+            listOf("long0" to 100L, "long1" to 200L, "long2" to 300L, "long3" to 400L),
             reads,
         )
     }
+
+    @Test
+    fun aModulesStepsSharingAnIntervalStartInChunksSpreadAcrossIt() {
+        val reads = readsOverDelayedTransport(longIntervalSteps(20, intervalMs = 20_000L), untilMs = 19_900L)
+
+        val expected = (0 until 20).map { "long$it" to (it / CxPoller.MAX_RECURRING_RUN) * 8_000L + (it % CxPoller.MAX_RECURRING_RUN + 1) * 100L }
+        assertEquals("chunks of ${CxPoller.MAX_RECURRING_RUN} start at 0 s, 8 s and 16 s", expected, reads)
+    }
+
+    private val ecuA = appModule("p1", requestHeader = "710", responseHeader = "77A")
+    private val ecuB = appModule("p2", requestHeader = "711", responseHeader = "77B")
+    private val ecuC = appModule("p3", requestHeader = "712", responseHeader = "77C")
+
+    private fun stepOn(
+        module: ObdModuleMessage,
+        signalId: String,
+        did: Int,
+        intervalMs: Long,
+        priority: Boolean = false,
+        followUpOf: String? = null,
+        runOnce: Boolean = false,
+    ) = ObdStepMessage(
+        signalId = signalId,
+        moduleId = module.moduleId,
+        command = "22%04X".format(did),
+        responseHeader = "77A",
+        intervalMs = intervalMs,
+        priority = priority,
+        runOnce = runOnce,
+        followUpOf = followUpOf,
+    )
+
+    /** [count] steps on [module] that are all due at once at start: no two share an interval. */
+    private fun dueAtStart(module: ObdModuleMessage, prefix: String, count: Int) =
+        (0 until count).map { stepOn(module, "$prefix$it", 0x4000 + it, intervalMs = 600_000L + it) }
+
+    /** A single-frame positive answer to [command] from the responder [stepOn] names. */
+    private fun framedPositiveReply(command: String): String {
+        val message = "62" + command.drop(2) + "0102"
+        return "77A" + "%02X".format(message.length / 2) + message
+    }
+
+    /** A poller for several ECUs over a [DelayedTransport] (100 ms per read unless
+     * [readDurationOf] says otherwise) that records every completed read with its completion
+     * time. */
+    private class EcuRun(
+        modules: List<ObdModuleMessage>,
+        maxReadsPerSecond: Int = 10,
+        quietModuleBackoffMs: Long = 0L,
+        readDurationOf: (String) -> Long? = { null },
+        replyOf: (String) -> String? = { null },
+    ) {
+        val clock = FakeClock()
+        val transport = DelayedTransport(clock, readDurationMs = 100L, readDurationOf = readDurationOf, replyOf = replyOf)
+        val reads = mutableListOf<Pair<String, Long>>()
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller: CxPoller
+
+        /** What the poller's orphan watchdog sees as the time of the last query. */
+        var lastQueryAtMs: () -> Long? = { null }
+        var orphaned = 0
+
+        init {
+            val session = CxCommandSession(transport, clock)
+            transport.session = session
+            poller = CxPoller(
+                session = session,
+                clock = clock,
+                modules = modules.associateBy { it.moduleId },
+                deadlineMs = 2000L,
+                setupDeadlineMs = 2000L,
+                maxReadsPerSecond = maxReadsPerSecond,
+                monotonicBaseNs = 0L,
+                quietModuleBackoffMs = quietModuleBackoffMs,
+                lastQueryAtMsProvider = { lastQueryAtMs() },
+                onOrphaned = { orphaned++ },
+                sink = {
+                    reads.add(it.signalId to clock.now())
+                    exchanges.add(it)
+                },
+            )
+        }
+
+        val readOrder: List<String> get() = reads.map { it.first }
+
+        fun timesOf(signalId: String) = reads.filter { it.first == signalId }.map { it.second }
+
+        fun driveUntil(timeMs: Long) = drive(clock, maxSteps = 1_000_000, until = { clock.now() >= timeMs })
+
+        fun driveUntilReads(count: Int) = drive(clock, maxSteps = 1_000_000, until = { reads.size >= count })
+
+        /** How often the adapter was switched to the module with [requestHeader]. */
+        fun switchesTo(requestHeader: String) = transport.writes.count { it == "ATSH$requestHeader" }
+    }
+
+    @Test
+    fun sameIntervalStepsOfOneModuleAreReadInOneVisitWithTheModuleSetupSentOnce() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val onA = (0 until 3).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 30_000L) }
+        val onB = (0 until 3).map { stepOn(ecuB, "b$it", 0x4100 + it, intervalMs = 30_000L) }
+
+        run.poller.start(onA + onB)
+        run.driveUntilReads(21)
+        run.poller.stop()
+
+        // ECU B's steps start half an interval after ECU A's: four visits to A, three to B.
+        val visitA = listOf("a0", "a1", "a2")
+        val visitB = listOf("b0", "b1", "b2")
+        assertEquals(
+            "each ECU's steps stay together, visit after visit",
+            List(3) { visitA + visitB }.flatten() + visitA,
+            run.readOrder,
+        )
+        assertEquals(
+            "the first visit to each ECU sends its setup once for all three reads",
+            appModuleSetup("710", "77A") + listOf("224000", "224001", "224002") +
+                listOf("ATSH711", "ATCRA77B", "ATFCSH711", "224100", "224101", "224102"),
+            run.transport.writes.take(15),
+        )
+        assertEquals("one switch per visit, not one per read", 4 to 3, run.switchesTo("710") to run.switchesTo("711"))
+    }
+
+    @Test
+    fun stepsThatDriftedApartByAReadDurationAreReadInOneVisitAgain() {
+        // a1's first read takes 1.5 s, so a1 and a2 come due that much later than a0 from then on
+        // while one-shots for the other ECU wait for every free slot.
+        var slowReads = 1
+        val run = EcuRun(listOf(ecuA, ecuB), readDurationOf = { command -> if (command == "224001" && slowReads-- > 0) 1_500L else null })
+        val onA = (0 until 3).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 30_000L) }
+        val oneShots = (0 until 1_500).map { oneShotOn(ecuB, "o$it", 0x5000 + it) }
+
+        run.poller.start(onA)
+        run.poller.enqueueOneShot(emptyList(), oneShots)
+        run.driveUntil(125_000L)
+        run.poller.stop()
+
+        val recurringAt = run.reads.filter { it.first.startsWith("a") }
+        assertEquals(listOf("a0" to 100L, "a1" to 1_600L, "a2" to 1_700L), recurringAt.take(3))
+        for ((cycle, visit) in recurringAt.drop(3).chunked(3).withIndex()) {
+            assertEquals("cycle ${cycle + 2}", listOf("a0", "a1", "a2"), visit.map { it.first })
+            assertEquals("cycle ${cycle + 2}: read back to back, got $visit", 200L, visit.last().second - visit.first().second)
+        }
+        assertEquals(15, recurringAt.size)
+        assertEquals("one visit per cycle", 5, run.switchesTo("710"))
+    }
+
+    @Test
+    fun aStepReadEarlyInARunDoesNotEndUpOnAShorterInterval() {
+        // b (10 s) may ride along up to 1 s early whenever a (9 s) is read just before it is due.
+        val run = EcuRun(listOf(ecuA))
+        val a = stepOn(ecuA, "a", 0x4000, intervalMs = 9_000L)
+        val b = stepOn(ecuA, "b", 0x4001, intervalMs = 10_000L)
+
+        run.poller.start(listOf(a, b))
+        run.driveUntil(1_000_000L)
+        run.poller.stop()
+
+        val bAt = run.reads.filter { it.first == "b" }.map { it.second }
+        val gaps = bAt.zipWithNext { earlier, later -> later - earlier }
+        assertTrue("b must have been read early at least once, shortest gap ${gaps.min()}", gaps.any { it < 10_000L })
+        assertTrue("b read ${bAt.size} times in 1000 s", bAt.size in 95..101)
+        assertTrue("no gap may fall short of the interval by more than the lookahead, shortest gap ${gaps.min()}", gaps.all { it >= 9_000L })
+    }
+
+    @Test
+    fun theRunCapHandsTheSlotToAWaitingOneShot() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val oneShots = (0 until 6).map { oneShotOn(ecuB, "o$it", 0x5000 + it) }
+
+        run.poller.start(dueAtStart(ecuA, "r", 12))
+        run.poller.enqueueOneShot(emptyList(), oneShots)
+        run.driveUntilReads(18)
+        run.poller.stop()
+
+        assertEquals(
+            (0 until 8).map { "r$it" } + listOf("o0", "o1", "o2", "o3") + (8 until 12).map { "r$it" } + listOf("o4", "o5"),
+            run.readOrder,
+        )
+        assertEquals("two visits to each ECU", 2, run.switchesTo("711"))
+    }
+
+    @Test
+    fun aRunEndsForAOneShotOnceItsModuleHasNothingLeftToRead() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+
+        run.poller.start(dueAtStart(ecuA, "r", 3))
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(ecuB, "o0", 0x5000)))
+        run.driveUntilReads(4)
+        run.poller.stop()
+
+        assertEquals(listOf("r0", "r1", "r2", "o0"), run.readOrder)
+    }
+
+    @Test
+    fun aOneShotForTheActiveModuleDoesNotWaitForTheRunAndNeedsNoSwitch() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val oneShots = (0 until 6).map { oneShotOn(ecuA, "o$it", 0x5000 + it) }
+
+        run.poller.start(dueAtStart(ecuA, "r", 12))
+        run.poller.enqueueOneShot(emptyList(), oneShots)
+        run.driveUntilReads(10)
+        run.poller.stop()
+
+        assertEquals(listOf("r0", "o0", "o1", "o2", "o3", "r1", "o4", "o5", "r2", "r3"), run.readOrder.take(10))
+        assertEquals(appModuleSetup("710", "77A"), run.transport.writes.filter { it.startsWith("AT") })
+    }
+
+    @Test
+    fun aDuePriorityStepOfAnotherModuleInterruptsTheReadsOnTheActiveModule() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val core = stepOn(ecuB, "core", 0x4100, intervalMs = 500L, priority = true)
+
+        run.poller.start(dueAtStart(ecuA, "r", 40) + core)
+        run.driveUntilReads(19)
+        run.poller.stop()
+
+        // Due again 500 ms after its read completed, it takes the very next slot.
+        val order = run.readOrder.map { if (it == "core") it else "R" }
+        val between = List(5) { "R" }
+        assertEquals(listOf("core") + between + "core" + between + "core" + between + "core", order)
+        assertEquals(listOf(100L, 700L, 1_300L, 1_900L), run.timesOf("core"))
+    }
+
+    @Test
+    fun aSingleStepThatIsAlwaysDueStillYieldsToOneShotsAfterEveryRead() {
+        // 200 ms between reads: the step is due again before the next read may go out.
+        val run = EcuRun(listOf(ecuA, ecuB), maxReadsPerSecond = 5)
+        val oneShots = (0 until 8).map { oneShotOn(ecuB, "o$it", 0x5000 + it) }
+
+        run.poller.start(listOf(stepOn(ecuA, "fast", 0x4000, intervalMs = 50L)))
+        run.poller.enqueueOneShot(emptyList(), oneShots)
+        run.driveUntilReads(11)
+        run.poller.stop()
+
+        assertEquals(
+            listOf("fast", "o0", "o1", "o2", "o3", "fast", "o4", "o5", "o6", "o7", "fast"),
+            run.readOrder,
+        )
+    }
+
+    @Test
+    fun aSingleModulePlanNeverRunsMoreThanAChunkBackToBackEvenWithTheNextChunkInReach() {
+        // Twelve chunks 5 s apart: once a chunk is read, the next one is due within the 5 s a
+        // step may be read early.
+        val reads = readsOverDelayedTransport(longIntervalSteps(96, intervalMs = 60_000L), untilMs = 130_000L)
+        var burst = 1
+        var longestBurst = 1
+        for (gap in reads.zipWithNext { a, b -> b.second - a.second }) {
+            burst = if (gap <= 100L) burst + 1 else 1
+            longestBurst = maxOf(longestBurst, burst)
+        }
+
+        assertEquals(CxPoller.MAX_RECURRING_RUN, longestBurst)
+        assertEquals("every step once per minute", 96 * 2 + 16, reads.size)
+    }
+
+    @Test
+    fun aStepIsNeverReadMoreThanFiveSecondsEarlyHoweverLongItsInterval() {
+        fun secondReadOfTheLongStep(leadIntervalMs: Long): Long {
+            val run = EcuRun(listOf(ecuA))
+            run.poller.start(listOf(stepOn(ecuA, "lead", 0x4000, leadIntervalMs), stepOn(ecuA, "long", 0x4001, intervalMs = 100_000L)))
+            run.driveUntil(101_000L)
+            run.poller.stop()
+            return run.timesOf("long")[1]
+        }
+
+        // The long step is due again at 100.2 s; a tenth of its interval would be 10 s.
+        assertEquals("4.5 s early: read right behind the lead step", 95_800L, secondReadOfTheLongStep(leadIntervalMs = 95_500L))
+        assertEquals("6 s early: read when it is due", 100_300L, secondReadOfTheLongStep(leadIntervalMs = 94_000L))
+    }
+
+    @Test
+    fun aStepWhoseIntervalNoOtherStepSharesIsDueAtStartWhateverItsInterval() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val shared = (0 until 10).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 60_000L) }
+        val odometer = stepOn(ecuB, "odometer", 0x4100, intervalMs = 86_400_000L)
+        val hourly = stepOn(ecuA, "hourly", 0x4200, intervalMs = 3_600_000L)
+
+        run.poller.start(shared + odometer + hourly)
+        run.driveUntilReads(10)
+        run.poller.stop()
+
+        // Only the reads due with them go first: the shared interval's first chunk of eight.
+        assertEquals((0 until 8).map { "a$it" } + listOf("hourly", "odometer"), run.readOrder)
+        assertEquals("no start offset, at ${run.reads.last().second}", 1_000L, run.reads.last().second)
+    }
+
+    @Test
+    fun theFirstStepsOfEveryIntervalAreDueAtStartHoweverTheModulesAreInterleaved() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val minute = listOf(
+            stepOn(ecuB, "m_b0", 0x4100, intervalMs = 60_000L),
+            stepOn(ecuA, "m_a0", 0x4000, intervalMs = 60_000L),
+            stepOn(ecuA, "m_a1", 0x4001, intervalMs = 60_000L),
+            stepOn(ecuB, "m_b1", 0x4101, intervalMs = 60_000L),
+        )
+        val tenMinutes = listOf(
+            stepOn(ecuA, "t_a0", 0x4010, intervalMs = 600_000L),
+            stepOn(ecuB, "t_b0", 0x4110, intervalMs = 600_000L),
+            stepOn(ecuA, "t_a1", 0x4011, intervalMs = 600_000L),
+        )
+
+        run.poller.start(minute + tenMinutes)
+        run.driveUntilReads(4)
+        run.poller.stop()
+
+        // The chunk holding an interval's first step starts at once: m_b0 with m_b1, t_a0 with t_a1.
+        assertEquals(setOf("m_b0", "m_b1", "t_a0", "t_a1"), run.readOrder.toSet())
+        assertEquals("all four back to back from the start", 400L, run.reads.last().second)
+    }
+
+    @Test
+    fun aModulesOnlyStepOfASharedIntervalStartsNoLaterThanItsOwnPositionInTheInterval() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val onA = (0 until 9).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 10_000L) }
+        val lone = stepOn(ecuB, "lone", 0x4100, intervalMs = 10_000L)
+
+        // Second of ten steps: 10 s * 1 / 10 = 1 s, although only three chunks share the interval.
+        run.poller.start(listOf(onA.first(), lone) + onA.drop(1))
+        run.driveUntil(9_900L)
+        run.poller.stop()
+
+        val firstReadAt = run.reads.groupBy({ it.first }, { it.second }).mapValues { it.value.first() }
+        assertEquals("issued at 1 s, read 100 ms later", 1_100L, firstReadAt.getValue("lone"))
+        assertEquals("a0's chunk of eight starts at once", 800L, firstReadAt.getValue("a7"))
+        assertEquals("the ninth step of ECU A keeps its own position's offset", 9_100L, firstReadAt.getValue("a8"))
+    }
+
+    /** When a 5 s step on ECU B is read in two minutes while [busyCount] steps of ECU A, each a
+     * whole interval late all the time, keep the bus busy. */
+    private fun slowStepBehindABusyModule(busyCount: Int, busyIntervalMs: Long): List<Long> {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val busy = (0 until busyCount).map { stepOn(ecuA, "a$it", 0x4000 + it, busyIntervalMs) }
+        run.poller.start(busy + stepOn(ecuB, "slow", 0x4100, intervalMs = 5_000L))
+        run.driveUntil(120_000L)
+        run.poller.stop()
+        return run.timesOf("slow")
+    }
+
+    @Test
+    fun aLongStepOfAnotherModuleGetsItsOverdueSlotBehindAnEvenOrAnOddNumberOfBusySteps() {
+        for ((busyCount, busyIntervalMs) in listOf(7 to 300L, 8 to 300L, 12 to 400L, 16 to 500L)) {
+            val times = slowStepBehindABusyModule(busyCount, busyIntervalMs)
+
+            assertTrue(
+                "$busyCount busy steps: the 5 s step was read ${times.size}x, at $times",
+                times.size >= 11 && maxGapMs(times, 120_000L) <= 11_000L,
+            )
+        }
+    }
+
+    @Test
+    fun aLongStepGetsItsOverdueSlotWhileTwoOtherModulesWithOverdueStepsTakeTurns() {
+        val run = EcuRun(listOf(ecuA, ecuB, ecuC))
+        val busy = (0 until 8).flatMap {
+            listOf(stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 300L), stepOn(ecuC, "c$it", 0x4200 + it, intervalMs = 300L))
+        }
+
+        // The adapter keeps changing between ECU A and ECU C, so runs stay short and their steps
+        // could ride along ahead of ECU B's step, which has 500 ms of slack.
+        run.poller.start(busy + stepOn(ecuB, "slow", 0x4100, intervalMs = 5_000L))
+        run.driveUntil(120_000L)
+        run.poller.stop()
+
+        val times = run.timesOf("slow")
+        // Overdue 10 s after each read, then at most its slack and a few reads behind.
+        assertTrue("the 5 s step was read ${times.size}x, at $times", times.size >= 10 && maxGapMs(times, 120_000L) <= 12_000L)
+    }
+
+    @Test
+    fun ridersNeverDelayADuePriorityStepOfAnotherModule() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val core = stepOn(ecuB, "core", 0x4100, intervalMs = 1_250L, priority = true)
+        val onA = (0 until 6).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 900L) }
+
+        // The priority step is due again at 1.35 s, in the middle of ECU A's second visit, and
+        // has slack for one more read.
+        run.poller.start(listOf(core) + onA)
+        run.driveUntilReads(14)
+        run.poller.stop()
+
+        assertEquals(
+            listOf("core", "a0", "a1", "a2", "a3", "a4", "a5", "a0", "a1", "a2", "core", "a3", "a4", "a5"),
+            run.readOrder,
+        )
+        assertEquals(listOf(100L, 1_500L), run.timesOf("core"))
+    }
+
+    @Test
+    fun aShortPriorityStepDoesNotTieTheScheduleToItsModule() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val core = stepOn(ecuA, "core", 0x4000, intervalMs = 500L, priority = true)
+        val backlog = (0 until 20).map { stepOn(ecuA, "a$it", 0x4001 + it, intervalMs = 1_000L) }
+
+        run.poller.start(listOf(core) + backlog + stepOn(ecuB, "b", 0x4100, intervalMs = 1_000L))
+        run.driveUntil(120_000L)
+        run.poller.stop()
+
+        val counts = run.reads.groupingBy { it.first }.eachCount()
+        assertEquals("the priority step keeps its 500 ms", 200, counts["core"])
+        assertTrue("ECU B's step shares the rest with 20 steps of ECU A, read ${counts["b"]}x", (counts["b"] ?: 0) >= 40)
+        assertTrue("got $counts", backlog.all { (counts[it.signalId] ?: 0) >= 40 })
+    }
+
+    @Test
+    fun twoModulesWithABacklogShareTheBusNextToAShortPriorityStep() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val core = stepOn(ecuA, "core", 0x4000, intervalMs = 500L, priority = true)
+        val onA = (0 until 20).map { stepOn(ecuA, "a$it", 0x4001 + it, intervalMs = 1_000L) }
+        val onB = (0 until 20).map { stepOn(ecuB, "b$it", 0x4100 + it, intervalMs = 1_000L) }
+
+        run.poller.start(listOf(core) + onA + onB)
+        run.driveUntil(120_000L)
+        run.poller.stop()
+
+        val counts = run.reads.groupingBy { it.first }.eachCount()
+        assertEquals(200, counts["core"])
+        assertTrue("every step of both ECUs gets its share, got $counts", (onA + onB).all { (counts[it.signalId] ?: 0) >= 20 })
+    }
+
+    /** When a 1 s step on ECU B is read in two minutes next to 50 steps of ECU A that need 5 s
+     * of reads per 2 s interval. */
+    private fun shortStepNextToOverdueSteps(priority: Boolean): List<Long> {
+        val run = EcuRun(listOf(ecuA, ecuB))
+        val overdue = (0 until 50).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 2_000L) }
+        run.poller.start(overdue + stepOn(ecuB, "short", 0x4100, intervalMs = 1_000L, priority = priority))
+        run.driveUntil(120_000L)
+        run.poller.stop()
+        assertTrue("no step of ECU A may starve", overdue.all { run.timesOf(it.signalId).size >= 20 })
+        return run.timesOf("short")
+    }
+
+    @Test
+    fun aShortStepOfAnotherModuleKeepsItsCadenceWhileLongStepsAreOverdue() {
+        val times = shortStepNextToOverdueSteps(priority = false)
+
+        assertTrue("read ${times.size}x", times.size >= 95)
+        assertTrue("longest gap ${maxGapMs(times, 120_000L)} ms", maxGapMs(times, 120_000L) <= 1_400L)
+    }
+
+    @Test
+    fun aPriorityStepOfAnotherModuleKeepsItsIntervalWhileLongStepsAreOverdue() {
+        val times = shortStepNextToOverdueSteps(priority = true)
+
+        // Due 1 s after its read completed, read in the next slot: every 1.1 s.
+        assertTrue("read ${times.size}x", times.size >= 109)
+        assertTrue("longest gap ${maxGapMs(times, 120_000L)} ms", maxGapMs(times, 120_000L) <= 1_100L)
+    }
+
+    @Test
+    fun aPriorityStepKeepsItsIntervalNextToASurveyOfAnotherModuleAndTakesItsModuleMatesAlong() {
+        val run = EcuRun(listOf(ecuA, ecuB, ecuC), maxReadsPerSecond = 5)
+        val survey = (0 until 400).map { stepOn(ecuA, "a$it", 0x4400 + it, intervalMs = 60_000L) }
+        val core = stepOn(ecuB, "core", 0x4300, intervalMs = 1_000L, priority = true)
+        val mates = (0 until 3).map { stepOn(ecuB, "b$it", 0x4100 + it, intervalMs = 5_000L) }
+
+        run.poller.start(survey + core + mates + stepOn(ecuC, "odometer", 0x4200, intervalMs = 600_000L))
+        run.driveUntil(600_000L)
+        run.poller.stop()
+
+        val counts = run.reads.groupingBy { it.first }.eachCount()
+        assertEquals("due 1 s after its read, read in the next 200 ms slot", 500, counts["core"])
+        assertTrue("the 5 s steps of its ECU, got $counts", mates.all { (counts[it.signalId] ?: 0) >= 110 })
+        assertTrue("the survey keeps its share", survey.all { (counts[it.signalId] ?: 0) >= 5 })
+        assertTrue(
+            "the 5 s steps ride along with the priority step instead of costing visits of their own, ${run.switchesTo("711")} switches",
+            run.switchesTo("711") <= 510,
+        )
+    }
+
+    @Test
+    fun stepsOfTheActiveModuleRideAlongBeforeTheScheduleMovesToAnotherModule() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+
+        // Shortest interval first alone would go a0, b0, a1, b1, a2: a switch before every read.
+        run.poller.start(
+            listOf(
+                stepOn(ecuA, "a0", 0x4000, intervalMs = 10_000L),
+                stepOn(ecuB, "b0", 0x4100, intervalMs = 11_000L),
+                stepOn(ecuA, "a1", 0x4001, intervalMs = 12_000L),
+                stepOn(ecuB, "b1", 0x4101, intervalMs = 13_000L),
+                stepOn(ecuA, "a2", 0x4002, intervalMs = 14_000L),
+            ),
+        )
+        run.driveUntilReads(5)
+        run.poller.stop()
+
+        assertEquals(listOf("a0", "a1", "a2", "b0", "b1"), run.readOrder)
+        assertEquals(1 to 1, run.switchesTo("710") to run.switchesTo("711"))
+    }
+
+    @Test
+    fun atMostSevenRidersInARowGoAheadOfADueStepOfAnotherModuleHoweverOftenTheModuleChanges() {
+        val run = EcuRun(listOf(ecuA, ecuB, ecuC))
+        fun waiting(module: ObdModuleMessage, prefix: String, did: Int, intervalMs: Long) =
+            (0 until 10).map { stepOn(module, "$prefix$it", did + it, intervalMs + it) }
+
+        // The two priority steps pull the adapter back and forth between ECU A and ECU C, so no
+        // run gets long, and both ECUs have due steps to take along. ECU B's step has the
+        // shortest interval of the others and 5 s of slack.
+        run.poller.start(
+            listOf(
+                stepOn(ecuA, "coreA", 0x4000, intervalMs = 300L, priority = true),
+                stepOn(ecuC, "coreC", 0x4200, intervalMs = 300L, priority = true),
+            ) + waiting(ecuA, "a", 0x4010, intervalMs = 200_000L) + waiting(ecuC, "c", 0x4210, intervalMs = 300_000L) +
+                stepOn(ecuB, "b", 0x4100, intervalMs = 100_000L),
+        )
+        run.driveUntil(3_000L)
+        run.poller.stop()
+
+        val ahead = run.readOrder.takeWhile { it != "b" }
+        assertTrue("riders of both ECUs, in $ahead", ahead.any { it.startsWith("a") } && ahead.any { it.startsWith("c") })
+        assertEquals("riders ahead of ECU B's step, in $ahead", CxPoller.MAX_RECURRING_RUN - 1, ahead.count { !it.startsWith("core") })
+        assertEquals(listOf(1_600L), run.timesOf("b"))
+    }
+
+    @Test
+    fun ridersHoldTheTurnOfAStepOfAnotherModuleBackByNoMoreThanATenthOfItsInterval() {
+        fun readOrder(intervalOnEcuBMs: Long): List<String> {
+            val run = EcuRun(listOf(ecuA, ecuB))
+            // a0 is read first, then it is b's turn while a1..a3 are due on the active ECU.
+            run.poller.start(
+                listOf(stepOn(ecuA, "a0", 0x4000, intervalMs = 900L), stepOn(ecuB, "b", 0x4100, intervalOnEcuBMs)) +
+                    (1..3).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 5_000L + it) },
+            )
+            run.driveUntilReads(5)
+            run.poller.stop()
+            return run.readOrder.take(5)
+        }
+
+        assertEquals("100 ms of slack: one 100 ms read", listOf("a0", "a1", "b", "a2", "a3"), readOrder(intervalOnEcuBMs = 1_000L))
+        assertEquals("200 ms of slack: two reads", listOf("a0", "a1", "a2", "b", "a3"), readOrder(intervalOnEcuBMs = 2_000L))
+        assertEquals("no slack for a read: none", listOf("a0", "b", "a1", "a2", "a3"), readOrder(intervalOnEcuBMs = 950L))
+    }
+
+    @Test
+    fun aFollowUpOnAnotherModuleThanItsProbeRunsRightAfterTheProbe() {
+        for ((maxReadsPerSecond, followUpAtMs) in listOf(10 to 200L, 2 to 600L)) {
+            val run = EcuRun(listOf(ecuA, ecuB), maxReadsPerSecond = maxReadsPerSecond, replyOf = { framedPositiveReply(it) })
+            val onA = listOf(stepOn(ecuA, "probe", 0x4000, intervalMs = 60_000L)) +
+                (1 until 8).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 60_000L) }
+
+            run.poller.start(onA + stepOn(ecuB, "followUp", 0x4100, intervalMs = 0L, followUpOf = "probe"))
+            run.driveUntilReads(3)
+            run.poller.stop()
+
+            assertEquals(
+                "$maxReadsPerSecond reads/s: not behind the probe's seven module-mates",
+                listOf("probe" to 100L, "followUp" to followUpAtMs),
+                run.reads.take(2),
+            )
+        }
+    }
+
+    @Test
+    fun followUpsBeyondOneOneShotRunDoNotWaitForARunOnAnotherModule() {
+        val run = EcuRun(listOf(ecuA, ecuB), replyOf = { framedPositiveReply(it) })
+        val followUps = (0 until 6).map { stepOn(ecuA, "fu$it", 0x4200 + it, intervalMs = 0L, followUpOf = "probe") }
+        val onB = (0 until 12).map { stepOn(ecuB, "b$it", 0x4100 + it, intervalMs = 600_000L + it) }
+
+        run.poller.start(listOf(stepOn(ecuA, "probe", 0x4000, intervalMs = 60_000L)) + followUps + onB)
+        run.driveUntilReads(10)
+        run.poller.stop()
+
+        assertEquals(
+            listOf("probe", "fu0", "fu1", "fu2", "fu3", "b0", "fu4", "fu5", "b1", "b2"),
+            run.readOrder.take(10),
+        )
+        assertEquals(listOf(800L), run.timesOf("fu5").take(1))
+    }
+
+    @Test
+    fun aRunOnceStepRunsAfterTheFirstRecurringReadNotAfterItsModuleMates() {
+        val run = EcuRun(listOf(ecuA, ecuB))
+
+        run.poller.start(dueAtStart(ecuA, "r", 5) + stepOn(ecuB, "once", 0x4100, intervalMs = 0L, runOnce = true))
+        run.driveUntilReads(6)
+        run.poller.stop()
+
+        assertEquals(listOf("r0", "once", "r1", "r2", "r3", "r4"), run.readOrder)
+    }
+
+    @Test
+    fun theWatchdogStopsThePollerInTheMiddleOfARun() {
+        val run = EcuRun(listOf(ecuA))
+        run.lastQueryAtMs = { if (run.reads.size < 4) run.clock.now() else 0L }
+
+        run.poller.start((0 until 3).map { stepOn(ecuA, "a$it", 0x4000 + it, intervalMs = 60_000L) })
+        run.driveUntil(200_000L)
+
+        assertEquals(listOf("a0", "a1", "a2", "a0"), run.readOrder)
+        assertEquals(1, run.orphaned)
+        assertEquals(4, run.transport.readsUnderHeader.size)
+    }
+
+    private class WaitingRider(val clock: FakeClock, val poller: CxPoller, val transport: ScriptedTransport) {
+        val writesBefore = transport.writes.size
+        val writesSince: List<String> get() = transport.writes.drop(writesBefore)
+    }
+
+    /** A poller that has just read `lead` on ECU A at 10 s and armed the wake-up for the next
+     * slot, 100 ms later, to read `rider` along, which is not due for another 600 ms. */
+    private fun pollerWithARiderWaitingForItsSlot(): WaitingRider {
+        val clock = FakeClock()
+        val (poller, transport) = setupTrackingPoller(listOf(ecuA, ecuB), clock)
+        poller.start(listOf(stepOn(ecuA, "lead", 0x4000, intervalMs = 10_000L), stepOn(ecuA, "rider", 0x4001, intervalMs = 10_500L)))
+        drive(clock, until = { transport.writes.count { it == "224000" } == 2 })
+        assertEquals(10_000L, clock.now())
+        return WaitingRider(clock, poller, transport)
+    }
+
+    @Test
+    fun aRiderIsReadInTheNextSlotWithoutAnySetup() {
+        val waiting = pollerWithARiderWaitingForItsSlot()
+
+        drive(waiting.clock, until = { waiting.writesSince.isNotEmpty() })
+
+        assertEquals(listOf("224001"), waiting.writesSince)
+        assertEquals(10_100L, waiting.clock.now())
+    }
+
+    @Test
+    fun forgettingTheAdapterStateWhileARiderWaitsEndsTheRun() {
+        val waiting = pollerWithARiderWaitingForItsSlot()
+
+        waiting.poller.resetActiveModule()
+        drive(waiting.clock, until = { "224001" in waiting.writesSince })
+
+        assertEquals("read when it is due, with the whole setup", appModuleSetup("710", "77A") + "224001", waiting.writesSince)
+        assertEquals(10_600L, waiting.clock.now())
+    }
+
+    @Test
+    fun stoppingWhileARiderWaitsCancelsItsRead() {
+        val waiting = pollerWithARiderWaitingForItsSlot()
+
+        waiting.poller.stop()
+        drive(waiting.clock, maxSteps = 50)
+
+        assertEquals(emptyList<String>(), waiting.writesSince)
+    }
+
+    @Test
+    fun anOrdinaryOneShotForAnotherModuleQueuedWhileARiderWaitsRunsBehindIt() {
+        val waiting = pollerWithARiderWaitingForItsSlot()
+
+        waiting.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(ecuB, "o", 0x5000)))
+        drive(waiting.clock, until = { "225000" in waiting.writesSince })
+
+        assertEquals(listOf("224001", "ATSH711", "ATCRA77B", "ATFCSH711", "225000"), waiting.writesSince)
+    }
+
+    @Test
+    fun aPriorityOneShotForAnotherModuleQueuedWhileARiderWaitsRunsFirstAndEndsTheRun() {
+        val waiting = pollerWithARiderWaitingForItsSlot()
+
+        waiting.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(ecuB, "o", 0x5000).copy(priority = true)))
+        drive(waiting.clock, until = { "224001" in waiting.writesSince })
+
+        assertEquals(
+            listOf("ATSH711", "ATCRA77B", "ATFCSH711", "225000", "ATSH710", "ATCRA77A", "ATFCSH710", "224001"),
+            waiting.writesSince,
+        )
+        assertEquals("the rider is read when it is due, a visit of its own", 10_600L, waiting.clock.now())
+    }
+
+    @Test
+    fun aFailedReadEndsTheRunAndTheNextReadOfTheModuleGetsItsWholeSetupAgain() {
+        val clock = FakeClock()
+        val transport = ScriptedTransport { command ->
+            when {
+                command == "224001" -> null
+                command.startsWith("AT") -> "OK"
+                else -> "62${command.drop(2)}00"
+            }
+        }
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        var poller: CxPoller? = null
+        // The owner of a poller forgets the adapter state after every resync step, see
+        // `CxPoller.resetActiveModule`.
+        session.configureResync(listOf(CxResyncStep("ATZ") { true }), 2000L) { poller?.resetActiveModule() }
+        poller = CxPoller(
+            session = session,
+            clock = clock,
+            modules = mapOf(ecuA.moduleId to ecuA),
+            deadlineMs = 2000L,
+            setupDeadlineMs = 2000L,
+            maxReadsPerSecond = 10,
+            monotonicBaseNs = 0L,
+        )
+
+        poller.start((0 until 3).map { stepOn(ecuA, "r$it", 0x4000 + it, intervalMs = 5_000L) })
+        drive(clock, until = { "ATZ" in transport.writes })
+        val from = transport.writes.indexOf("ATZ") + 1
+        drive(clock, maxSteps = 500, until = { transport.writes.drop(from).any { it.startsWith("22") } })
+
+        assertEquals(listOf("224000", "224001"), transport.writes.take(from).filter { it.startsWith("22") })
+        assertEquals(appModuleSetup("710", "77A") + "224002", transport.writesUntil("224002", from))
+    }
+
+    @Test
+    fun aFailedSetupOfTheNextModuleIsReportedWithoutItsReadAndTheFormerModuleIsSetUpAgain() {
+        val clock = FakeClock()
+        val exchanges = mutableListOf<CxPollExchange>()
+        val (poller, transport) = setupTrackingPoller(listOf(ecuA, ecuB), clock, overrides = mapOf("ATCRA77B" to "?"), sink = { exchanges.add(it) })
+
+        poller.start(
+            listOf(
+                stepOn(ecuA, "a0", 0x4000, intervalMs = 10_000L),
+                stepOn(ecuB, "b0", 0x4100, intervalMs = 10_500L),
+                stepOn(ecuA, "a1", 0x4001, intervalMs = 11_000L),
+            ),
+        )
+        drive(clock, until = { exchanges.size >= 3 })
+        val from = transport.writes.size
+        drive(clock, until = { transport.writes.drop(from).contains("224000") })
+
+        assertEquals(
+            listOf(
+                "a0" to ObdTransportStatusMessage.OK,
+                "a1" to ObdTransportStatusMessage.OK,
+                "b0" to ObdTransportStatusMessage.WRITE_FAILED,
+            ),
+            exchanges.take(3).map { it.signalId to it.transport },
+        )
+        assertFalse("224100" in transport.writes.take(from))
+        assertEquals(appModuleSetup("710", "77A") + "224000", transport.writesUntil("224000", from))
+    }
+
+    @Test
+    fun randomPlansOnThreeModulesKeepEveryStepServedAddressedAndPaced() {
+        val ecus = listOf(ecuA, ecuB, ecuC)
+        val headerOf = mapOf("p1" to "710", "p2" to "711", "p3" to "712")
+        val intervals = listOf(1_000L, 1_500L, 2_000L, 3_000L, 5_000L, 10_000L, 30_000L)
+        val untilMs = 300_000L
+        for (seed in 1L..40L) {
+            val random = java.util.Random(seed)
+            val maxReadsPerSecond = listOf(5, 10, 1000)[random.nextInt(3)]
+            val slotMs = maxOf(100L, 1000L / maxReadsPerSecond)
+            val ordinary = (0 until 3 + random.nextInt(28)).map {
+                stepOn(ecus[random.nextInt(3)], "s$it", 0x4000 + it, intervals[random.nextInt(intervals.size)])
+            }
+            val core = (0 until random.nextInt(3)).map {
+                stepOn(ecus[random.nextInt(3)], "core$it", 0x4800 + it, intervalMs = 5_000L * (it + 1), priority = true)
+            }
+            val steps = (ordinary + core).shuffled(random)
+            val oneShots = (0 until random.nextInt(25)).map {
+                random.nextInt(120_000).toLong() to oneShotOn(ecus[random.nextInt(3)], "o$it", 0x5000 + it).copy(priority = random.nextInt(4) == 0)
+            }
+            val moduleOf = (steps + oneShots.map { it.second }).associate { it.command to it.moduleId }
+            val run = EcuRun(ecus, maxReadsPerSecond = maxReadsPerSecond)
+
+            run.poller.start(steps)
+            oneShots.forEach { (atMs, oneShot) -> run.clock.schedule(atMs) { run.poller.enqueueOneShot(emptyList(), listOf(oneShot)) } }
+            run.driveUntil(untilMs)
+            run.poller.stop()
+
+            for ((command, header, atMs) in run.transport.readsUnderHeader) {
+                assertEquals("seed $seed: $command at $atMs ms under the wrong header", headerOf.getValue(moduleOf.getValue(command)), header)
+            }
+            val readWrittenAt = run.transport.readsUnderHeader.map { it.third }
+            assertTrue("seed $seed: rate limit", readWrittenAt.zipWithNext { a, b -> b - a }.all { it >= 1000L / maxReadsPerSecond })
+            for ((_, oneShot) in oneShots) {
+                assertEquals("seed $seed: ${oneShot.signalId} read exactly once", 1, run.timesOf(oneShot.signalId).size)
+            }
+            for (step in steps) {
+                val times = run.timesOf(step.signalId)
+                val allowedEarlyMs = minOf(step.intervalMs / 10, 5_000L)
+                assertTrue(
+                    "seed $seed: ${step.signalId} @${step.intervalMs} read at $times",
+                    times.zipWithNext { a, b -> b - a }.all { it >= step.intervalMs - allowedEarlyMs },
+                )
+                // Two intervals until it counts as overdue, then every other step may go first
+                // with a full run of riders behind an alternation slot of each rule.
+                val windowMs = 2 * step.intervalMs + (steps.size * 2L * CxPoller.MAX_RECURRING_RUN + 100) * slotMs
+                assertTrue(
+                    "seed $seed: ${step.signalId} @${step.intervalMs} on ${step.moduleId} went unread for ${maxGapMs(times, untilMs)} ms of $windowMs, ${steps.size} steps at $maxReadsPerSecond reads/s",
+                    maxGapMs(times, untilMs) <= windowMs,
+                )
+            }
+        }
+    }
+
 
     /** A poller over [modules] whose transport answers every adapter command `OK` (or what
      * [overrides] says, `null` for no reply) and every read with a positive response. */
@@ -1030,6 +1853,7 @@ class CxPollerTest {
         overrides: Map<String, String?> = emptyMap(),
         configureResync: Boolean = false,
         timingDefaults: List<String> = CxPoller.timingAfterInit(emptyList()),
+        sink: ((CxPollExchange) -> Unit)? = null,
     ): Pair<CxPoller, ScriptedTransport> {
         val transport = ScriptedTransport { command ->
             when {
@@ -1050,6 +1874,7 @@ class CxPollerTest {
             maxReadsPerSecond = 10,
             monotonicBaseNs = 0L,
             timingDefaults = timingDefaults,
+            sink = sink,
         )
         return poller to transport
     }
@@ -1290,9 +2115,9 @@ class CxPollerTest {
         )
 
         assertEquals(
-            "the first one-shot after a recurring read may switch module, the run then continues on it",
-            listOf("R", "a1", "a2", "R", "b1", "b2", "R", "a3"),
-            busyBusReadOrder(oneShots, count = 8),
+            "an ordinary one-shot that needs a module switch waits for the recurring reads on the active module, the one-shot run then continues on its module",
+            listOf("R", "a1", "a2") + List(CxPoller.MAX_RECURRING_RUN) { "R" } + listOf("b1", "b2", "R", "a3"),
+            busyBusReadOrder(oneShots, count = 15),
         )
     }
 
@@ -1306,8 +2131,8 @@ class CxPollerTest {
         )
 
         assertEquals(
-            listOf("R", "a1", "R", "b1", "R", "a2", "a3"),
-            busyBusReadOrder(oneShots, count = 7),
+            listOf("R", "a1") + List(CxPoller.MAX_RECURRING_RUN) { "R" } + listOf("b1", "R", "a2", "a3"),
+            busyBusReadOrder(oneShots, count = 14),
         )
     }
 

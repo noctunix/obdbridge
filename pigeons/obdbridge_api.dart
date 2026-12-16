@@ -151,7 +151,11 @@ class ObdStepMessage {
   String command;
   String responseHeader;
 
-  /// Minimum time between two issuances of this step, milliseconds.
+  /// Time between two issuances of this step, milliseconds: the step is due
+  /// again this long after its last read completed. Right after a read of
+  /// another step of the same module it can be read up to a tenth of the
+  /// interval (at most 5 s) before it is due; such an early read does not
+  /// bring the following ones forward.
   int intervalMs;
 
   /// `true` serves this recurring step as soon as it is due, ahead of every

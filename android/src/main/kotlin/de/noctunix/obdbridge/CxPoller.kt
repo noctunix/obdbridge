@@ -102,9 +102,12 @@ private class AdapterSetupTracker {
  *
  * [enqueueOneShot] additionally lets a caller append plan-shaped, read-once work
  * ([ObdApi.enqueueOneShot] only ever calls this for a recording's poller, never the live view's)
- * that [scheduleNext] runs in any idle time and, while recurring steps keep the bus busy, after
- * every recurring read — a run of at most [MAX_ONE_SHOT_RUN] queued steps, so a recurring step is
- * never delayed by more than that many one-shot reads.
+ * that [scheduleNext] runs in any idle time and, while recurring steps keep the bus busy, between
+ * recurring reads — a run of at most [MAX_ONE_SHOT_RUN] queued steps, so a recurring step is
+ * never delayed by more than that many one-shot reads. An ordinary queued step that needs a
+ * module switch waits until the recurring reads on the active module are through, for at most
+ * [MAX_RECURRING_RUN] recurring reads; every other queued step runs after the next recurring
+ * read.
  *
  * A step with [ObdStepMessage.followUpOf] is never scheduled itself: when the step it names
  * completes with a positive reply ([isPositiveReply]), it is queued as a priority one-shot, which
@@ -210,6 +213,9 @@ class CxPoller(
     private val minGlobalIntervalMs = (1000L / maxReadsPerSecond.coerceAtLeast(1))
     private var lastIssuedAtMs: Long? = null
 
+    /** How long the last vehicle read took, the estimate for what one more read costs. */
+    private var lastReadDurationMs = 0L
+
     private var consecutiveFailures = 0
 
     /** Consecutive times the [ObdConsecutiveFailuresPolicyMessage.resyncAndContinue] branch of
@@ -237,9 +243,28 @@ class CxPoller(
      * [MAX_ONE_SHOT_RUN]. Starts exhausted so a due recurring step goes first after [start]. */
     private var oneShotsSinceRecurring = MAX_ONE_SHOT_RUN
 
-    /** True when the last recurring read was picked shortest-interval-first, so [scheduleNext]
-     * gives the next recurring slot to the most overdue entry. */
+    /** Recurring reads [scheduleNext] has started since the last one-shot read, capped at
+     * [MAX_RECURRING_RUN]: how long a queued step has been held back for the reads of one
+     * module. */
+    private var recurringSinceOneShot = 0
+
+    /** True when the alternation in [scheduleNext] last picked shortest-interval-first, so its
+     * next slot goes to the most overdue entry. */
     private var overdueSlotNext = false
+
+    /** Riders [scheduleNext] has read since it last gave a slot to the alternation's own choice
+     * or found no non-priority entry due: how often in a row a rider went ahead of a due entry
+     * of another module. */
+    private var ridersSinceLeader = 0
+
+    /** When the first of those [ridersSinceLeader] riders was started. */
+    private var ridersSinceMs = 0L
+
+    /** The entries read in the run of recurring reads that is going on: the recurring reads on
+     * the active module since the adapter was switched to it or since the poller last had
+     * nothing to do. Empty once a read switched to another module or the adapter state was
+     * forgotten. */
+    private val recurringRun = mutableSetOf<Entry>()
     private var entries: List<Entry> = emptyList()
 
     /** The follow-up steps of each probe step of the plan, by the probe's `signalId`, in plan
@@ -286,26 +311,39 @@ class CxPoller(
      * plan order unless [runOnceLedger] already counts them as done. The follow-ups of a done
      * run-once probe that answered positively and have not been dealt with are queued too. Run-once
      * steps are not recurring entries, so they take no part in quiet-module backoff or
-     * idle-vehicle detection. Steps sharing one interval start spread evenly across it rather
-     * than all at once: a plan with many long-interval steps would otherwise open every
-     * connection with one read of each of them back to back. A step whose interval it shares
-     * with no other is due immediately. */
+     * idle-vehicle detection.
+     *
+     * Steps sharing one interval start spread across it rather than all at once: a plan with many
+     * long-interval steps would otherwise open every connection with one read of each of them
+     * back to back. They are spread by module, not one by one, so that the steps of one module
+     * are due together and [scheduleNext] reads them in one visit: each module's steps of that
+     * interval are cut, in plan order, into chunks of at most [MAX_RECURRING_RUN], and a chunk
+     * starts `intervalMs * i / n` after now, `i` being the position of the chunk's first step
+     * among the `n` steps of that interval. The first chunk of an interval, and so a step whose
+     * interval it shares with no other, is due immediately, and no step starts later than it
+     * would if every step had its own position's offset. */
     fun start(allSteps: List<ObdStepMessage>) {
         forgetAdapterState()
         overdueSlotNext = false
+        ridersSinceLeader = 0
+        recurringSinceOneShot = 0
         val now = clock.now()
         val (followUps, others) = allSteps.partition { it.followUpOf != null }
         val (runOnce, steps) = others.partition { it.runOnce }
         followUpsByProbe = followUps.groupBy { it.followUpOf.orEmpty() }
         runOnceProbeIds = runOnce.map { it.signalId }.filter { it in followUpsByProbe }.toSet()
         pendingRunOnce.clear()
-        val groupSizes = steps.groupingBy { it.intervalMs }.eachCount()
-        val groupIndex = mutableMapOf<Long, Int>()
-        entries = steps.map { step ->
-            val index = groupIndex[step.intervalMs] ?: 0
-            groupIndex[step.intervalMs] = index + 1
-            Entry(step, now + step.intervalMs * index / groupSizes.getValue(step.intervalMs))
+        val startOffsetsMs = LongArray(steps.size)
+        for ((intervalMs, sameInterval) in steps.indices.groupBy { steps[it].intervalMs }) {
+            val positions = sameInterval.withIndex().associate { (position, stepIndex) -> stepIndex to position }
+            sameInterval.groupBy { steps[it].moduleId }.values
+                .flatMap { it.chunked(MAX_RECURRING_RUN) }
+                .forEach { chunk ->
+                    val offsetMs = intervalMs * positions.getValue(chunk.first()) / sameInterval.size
+                    chunk.forEach { startOffsetsMs[it] = offsetMs }
+                }
         }
+        entries = steps.mapIndexed { index, step -> Entry(step, now + startOffsetsMs[index]) }
         queuePriorityOneShots(runOnce.filter { !runOnceLedger.isDone(it.signalId) }, owesResult = true)
         queuePriorityOneShots(
             runOnce
@@ -425,26 +463,34 @@ class CxPoller(
     }
 
     /** A wrongly skipped `ATSH` would send the next read to the wrong ECU, so every path that
-     * may have left the adapter in an unknown state forgets both. */
+     * may have left the adapter in an unknown state forgets both. A run of recurring reads ends
+     * with it: there is no active module left to stay on. */
     private fun forgetAdapterState() {
         activeModuleId = null
+        recurringRun.clear()
         adapterSetup.clear()
         appliedTiming = null
     }
 
-    /** The one scheduling decision this whole class makes: whether to run a due recurring entry,
-     * a queued one-shot step, or merely arm a wake-up for whichever of those becomes possible
+    /** Why [scheduleNext] chose a recurring entry. */
+    private enum class PickRule { PRIORITY, OVERDUE_FIRST, SHORTEST_FIRST, RIDER }
+
+    private class RecurringPick(val entry: Entry, val rule: PickRule)
+
+    /** The one scheduling decision this whole class makes: whether to run a recurring entry, a
+     * queued one-shot step, or merely arm a wake-up for whichever of those becomes possible
      * first. Always recomputed from scratch rather than trusting whatever an
      * earlier call decided — the only way [enqueueOneShot] can make freshly queued work run in
      * an idle gap that was already being waited out, and the only way a recurring step that
      * becomes due while a one-shot is running gets picked up the instant that one-shot's own
      * callback calls back in here, rather than only once the one-shot's own, unrelated interval
-     * would have fired anyway.
+     * would have fired anyway. The decision is made for the first instant the global rate limit
+     * allows a read; before that instant it only arms the wake-up for it.
      *
-     * An entry is due once its effective due time (its own `nextDueAtMs`, the global rate-limit
-     * floor and any quiet-module hold) has passed. Recurring slots alternate between two rules.
-     * Shortest-first: among the due entries the one with the shortest interval runs, and among
-     * those the one with the earliest deadline (`nextDueAtMs + intervalMs`). When many
+     * Leaders. An entry is due once its own `nextDueAtMs` and any quiet-module hold have passed.
+     * Which due entry is served is decided over all modules. Recurring slots alternate between
+     * two rules. Shortest-first: among the due entries the one with the shortest interval runs,
+     * and among those the one with the earliest deadline (`nextDueAtMs + intervalMs`). When many
      * long-interval steps are due at once (every step right after [start], or a backlog whose
      * total read time exceeds its interval), running them in release order would hold every
      * short-interval step back for a whole round of them. Overdue-first: an entry that missed a
@@ -452,66 +498,156 @@ class CxPoller(
      * read, the one due longest first (ties: the one that ran longest ago). A long-interval step
      * that shortest-first alone would starve thus waits for at most about one interval plus a
      * bounded queue of other overdue entries, while short-interval steps keep at least every
-     * other recurring slot. With no overdue entry the slot is shortest-first again. [start]
+     * other of these slots. With no overdue entry the slot is shortest-first again. [start]
      * resets the alternation. A due entry whose step is [ObdStepMessage.priority] preempts both
      * rules, the one latest relative to its interval first (ties: the one that ran longest ago),
      * and leaves the alternation untouched: a long backlog of overdue entries would otherwise
      * delay a core step by a multiple of its interval.
      *
-     * A queued one-shot step runs whenever no recurring entry is due, and otherwise after every
-     * recurring read: a plan that keeps the bus busy (a long-interval backlog right after a
+     * Riders. Every module switch costs one BLE round trip per setup command, several times
+     * what a read costs, so a visit to a module is used for more than the one entry that caused
+     * it. While no priority entry is due and the alternation's choice is not on the active
+     * module anyway, the slot goes to a rider instead: an entry of the active module that was
+     * not read in this run yet (the recurring reads on that module since the adapter was
+     * switched to it or the poller last had nothing to do) and is due or will be within
+     * [slackMs], a priority entry first, then the one due earliest. Reading an entry that
+     * little early is what keeps the steps of one module together: each is due again one
+     * interval after its own read completed, so steps read back to back come due a read
+     * duration apart, and the later ones would miss the visit the first one starts. An early
+     * read does not move the entry's schedule forward ([advance]). Riders never touch the
+     * alternation, and they are bounded three times over. A
+     * run takes a rider only while it has fewer than [MAX_RECURRING_RUN] reads, which is also
+     * what stops entries from chaining ever further ahead of their due time on an idle bus.
+     * While a non-priority entry is due, at most [MAX_RECURRING_RUN]` - 1` riders in a row go
+     * ahead of the alternation's choice, whatever modules they are on. And together they hold
+     * that choice back by no more than its own [slackMs], one more read counted at the duration
+     * of the last: a step may be read up to a tenth of its interval early as a rider, and
+     * riders may make its turn that much late, so a step whose slack is shorter than a read is
+     * not held back at all. Riders therefore delay a due priority entry by nothing, and the
+     * alternation keeps deciding which module is visited.
+     *
+     * A queued one-shot step runs whenever nothing recurring is to be read, and otherwise after
+     * a recurring read: a plan that keeps the bus busy (a long-interval backlog right after a
      * reconnect) would otherwise hold every queued step back until it drains, long past any
-     * deadline the caller is waiting with. That first one-shot may switch module; further queued
-     * steps follow it while the queue head addresses the module now active, up to
-     * [MAX_ONE_SHOT_RUN] one-shots since the recurring read, always in queue order (see
-     * [enqueueOneShot] for where a priority one-shot is queued). Recurring steps
-     * and one-shots rarely share a module, and every module switch costs one BLE round trip per
-     * setup command. */
+     * deadline the caller is waiting with. Only an ordinary one-shot that needs a module switch
+     * is held back: while the next recurring read is an entry of the active module not read in
+     * this run yet, for at most [MAX_RECURRING_RUN] recurring reads since the last one-shot. A
+     * [ObdStepMessage.priority] one-shot (a follow-up, a run-once step) and one for the active
+     * module take the slot after every recurring read. The first one-shot may switch module;
+     * further queued steps follow it while the queue head addresses the module now active, up
+     * to [MAX_ONE_SHOT_RUN] one-shots since the recurring read, always in queue order (see
+     * [enqueueOneShot] for where a priority one-shot is queued). */
     private fun scheduleNext() {
         if (stopped || pollInFlight) return
         val earliestAllowedMs = lastIssuedAtMs?.let { it + minGlobalIntervalMs } ?: 0L
         val now = clock.now()
-        fun dueAtMs(entry: Entry) = maxOf(
-            entry.nextDueAtMs,
-            earliestAllowedMs,
-            moduleQuietUntilMs[entry.step.moduleId] ?: 0L,
-        )
-        val due = entries.filter { dueAtMs(it) <= now }
+        val slotAtMs = maxOf(now, earliestAllowedMs)
+        fun heldUntilMs(entry: Entry) = moduleQuietUntilMs[entry.step.moduleId] ?: 0L
+        val due = entries.filter { maxOf(it.nextDueAtMs, heldUntilMs(it)) <= slotAtMs }
+        if (due.all { it.step.priority }) ridersSinceLeader = 0
+        val pick = leader(due, slotAtMs).let { leader ->
+            val ridesFirst = leader == null || (leader.rule != PickRule.PRIORITY && leader.entry.step.moduleId != activeModuleId)
+            (if (ridesFirst) rider(slotAtMs, heldBack = leader?.entry) else null) ?: leader
+        }
+        val head = oneShotQueue.firstOrNull()?.step
+        if (now < slotAtMs) {
+            if (pick != null || head != null) {
+                scheduledTask = clock.schedule(slotAtMs - now) { scheduleNext() }
+                return
+            }
+        } else {
+            val headOnActiveModule = head != null && head.moduleId == activeModuleId
+            val sameModuleRun = oneShotsSinceRecurring < MAX_ONE_SHOT_RUN && headOnActiveModule
+            val heldForRun = head != null && !head.priority && !headOnActiveModule &&
+                recurringSinceOneShot < MAX_RECURRING_RUN && pick != null && continuesRun(pick.entry)
+            if (head != null && (pick == null || sameModuleRun || (oneShotsSinceRecurring == 0 && !heldForRun))) {
+                scheduledTask = null
+                pollInFlight = true
+                oneShotsSinceRecurring = minOf(oneShotsSinceRecurring + 1, MAX_ONE_SHOT_RUN)
+                recurringSinceOneShot = 0
+                if (!headOnActiveModule) recurringRun.clear()
+                val queued = oneShotQueue.removeFirst()
+                inFlightOneShot = queued
+                runOneShot(queued)
+                return
+            }
+            if (pick != null) {
+                scheduledTask = null
+                pollInFlight = true
+                oneShotsSinceRecurring = 0
+                recurringSinceOneShot = minOf(recurringSinceOneShot + 1, MAX_RECURRING_RUN)
+                when (pick.rule) {
+                    PickRule.PRIORITY -> Unit
+                    PickRule.OVERDUE_FIRST -> {
+                        overdueSlotNext = false
+                        ridersSinceLeader = 0
+                    }
+                    PickRule.SHORTEST_FIRST -> {
+                        overdueSlotNext = true
+                        ridersSinceLeader = 0
+                    }
+                    PickRule.RIDER -> {
+                        if (ridersSinceLeader == 0) ridersSinceMs = now
+                        ridersSinceLeader++
+                    }
+                }
+                if (pick.entry.step.moduleId != activeModuleId) recurringRun.clear()
+                recurringRun.add(pick.entry)
+                runEntry(pick.entry)
+                return
+            }
+        }
+        recurringRun.clear()
+        val wakeAtMs = entries.minOfOrNull { maxOf(it.nextDueAtMs, earliestAllowedMs, heldUntilMs(it)) } ?: return
+        scheduledTask = clock.schedule((wakeAtMs - now).coerceAtLeast(0L)) { scheduleNext() }
+    }
+
+    /** The entry of [due] that is served next when only what is due counts, whichever module it
+     * is on, see [scheduleNext]; `null` if nothing is due. */
+    private fun leader(due: List<Entry>, atMs: Long): RecurringPick? {
         val priority = due.filter { it.step.priority }
-            .maxWithOrNull(compareBy({ (now - it.nextDueAtMs).toDouble() / it.step.intervalMs }, { -it.lastRunAtMs }))
-        val overdue = if (priority == null && overdueSlotNext) {
-            due.filter { now - it.nextDueAtMs >= it.step.intervalMs }
+            .maxWithOrNull(compareBy({ (atMs - it.nextDueAtMs).toDouble() / it.step.intervalMs }, { -it.lastRunAtMs }))
+        if (priority != null) return RecurringPick(priority, PickRule.PRIORITY)
+        val overdue = if (overdueSlotNext) {
+            due.filter { atMs - it.nextDueAtMs >= it.step.intervalMs }
                 .minWithOrNull(compareBy({ it.nextDueAtMs }, { it.lastRunAtMs }))
         } else {
             null
         }
-        val next = priority ?: overdue ?: due.minWithOrNull(
-            compareBy({ it.step.intervalMs }, { it.nextDueAtMs + it.step.intervalMs }, { it.lastRunAtMs }),
-        )
-        val head = oneShotQueue.firstOrNull()?.step
-        val sameModuleRun = oneShotsSinceRecurring < MAX_ONE_SHOT_RUN && head?.moduleId == activeModuleId
-        if (head != null && now >= earliestAllowedMs && (next == null || oneShotsSinceRecurring == 0 || sameModuleRun)) {
-            scheduledTask = null
-            pollInFlight = true
-            oneShotsSinceRecurring = minOf(oneShotsSinceRecurring + 1, MAX_ONE_SHOT_RUN)
-            val queued = oneShotQueue.removeFirst()
-            inFlightOneShot = queued
-            runOneShot(queued)
-            return
+        if (overdue != null) return RecurringPick(overdue, PickRule.OVERDUE_FIRST)
+        return due
+            .minWithOrNull(compareBy({ it.step.intervalMs }, { it.nextDueAtMs + it.step.intervalMs }, { it.lastRunAtMs }))
+            ?.let { RecurringPick(it, PickRule.SHORTEST_FIRST) }
+    }
+
+    /** The entry of the active module that may take the slot at [atMs] without having been
+     * chosen by [leader], see [scheduleNext]: ahead of [heldBack], the alternation's choice on
+     * another module, or with nothing due at all (`null`). `null` if there is no such entry or
+     * one of the bounds on riders is reached. */
+    private fun rider(atMs: Long, heldBack: Entry?): RecurringPick? {
+        if (recurringRun.isEmpty() || recurringRun.size >= MAX_RECURRING_RUN) return null
+        if (heldBack != null) {
+            if (ridersSinceLeader >= MAX_RECURRING_RUN - 1) return null
+            val heldBackMs = if (ridersSinceLeader == 0) 0L else atMs - ridersSinceMs
+            if (heldBackMs + maxOf(lastReadDurationMs, minGlobalIntervalMs) > slackMs(heldBack.step)) return null
         }
-        if (next != null) {
-            scheduledTask = null
-            pollInFlight = true
-            oneShotsSinceRecurring = 0
-            if (priority == null) overdueSlotNext = overdue == null
-            runEntry(next)
-            return
-        }
-        val wakeAtMs = listOfNotNull(
-            entries.minOfOrNull { dueAtMs(it) },
-            if (oneShotQueue.isNotEmpty()) maxOf(earliestAllowedMs, now) else null,
-        ).minOrNull() ?: return
-        scheduledTask = clock.schedule((wakeAtMs - now).coerceAtLeast(0L)) { scheduleNext() }
+        val heldUntilMs = moduleQuietUntilMs[activeModuleId] ?: 0L
+        return entries
+            .filter { continuesRun(it) && maxOf(it.nextDueAtMs - slackMs(it.step), heldUntilMs) <= atMs }
+            .minWithOrNull(compareBy({ !it.step.priority }, { it.nextDueAtMs }, { it.lastRunAtMs }))
+            ?.let { RecurringPick(it, PickRule.RIDER) }
+    }
+
+    /** Whether reading [entry] next keeps the run going: it is on the active module and was not
+     * read in this run yet. */
+    private fun continuesRun(entry: Entry) =
+        recurringRun.isNotEmpty() && entry.step.moduleId == activeModuleId && entry !in recurringRun
+
+    /** Moves [entry] one interval on after an attempt: from now, or from its due time if it was
+     * read before that. An entry that keeps riding along early in the runs of a module-mate with
+     * a slightly shorter interval would otherwise settle on that shorter interval for good. */
+    private fun advance(entry: Entry) {
+        entry.nextDueAtMs = maxOf(clock.now(), entry.nextDueAtMs) + entry.step.intervalMs
     }
 
     private fun runEntry(entry: Entry) {
@@ -636,10 +772,12 @@ class CxPoller(
         if (stopped) return
         val requestedAtEpochMs = System.currentTimeMillis()
         val startNanos = SystemClock.elapsedRealtimeNanos()
-        lastIssuedAtMs = clock.now()
-        entry.lastRunAtMs = clock.now()
+        val issuedAtMs = clock.now()
+        lastIssuedAtMs = issuedAtMs
+        entry.lastRunAtMs = issuedAtMs
         session.execute(entry.step.command, readDeadlineMsFor(entry.step.moduleId)) { result ->
             if (stopped) return@execute
+            lastReadDurationMs = clock.now() - issuedAtMs
             val receivedAtEpochMs = System.currentTimeMillis()
             val nowNanos = SystemClock.elapsedRealtimeNanos()
             val monotonicElapsedNs = nowNanos - monotonicBaseNs
@@ -694,7 +832,7 @@ class CxPoller(
                 forgetAdapterState()
                 onFailure()
             }
-            entry.nextDueAtMs = clock.now() + entry.step.intervalMs
+            advance(entry)
             pollInFlight = false
             if (!stopped) scheduleNext()
         }
@@ -734,7 +872,7 @@ class CxPoller(
             ),
         )
         onFailure()
-        entry.nextDueAtMs = clock.now() + entry.step.intervalMs
+        advance(entry)
         pollInFlight = false
         if (!stopped) scheduleNext()
     }
@@ -752,9 +890,11 @@ class CxPoller(
         val step = queued.step
         val requestedAtEpochMs = System.currentTimeMillis()
         val startNanos = SystemClock.elapsedRealtimeNanos()
-        lastIssuedAtMs = clock.now()
+        val issuedAtMs = clock.now()
+        lastIssuedAtMs = issuedAtMs
         session.execute(step.command, readDeadlineMsFor(step.moduleId)) { result ->
             if (stopped) return@execute
+            lastReadDurationMs = clock.now() - issuedAtMs
             inFlightOneShot = null
             val receivedAtEpochMs = System.currentTimeMillis()
             val nowNanos = SystemClock.elapsedRealtimeNanos()
@@ -1018,6 +1158,24 @@ class CxPoller(
 
         /** Most one-shot reads [scheduleNext] runs back to back while a recurring step is due. */
         const val MAX_ONE_SHOT_RUN = 4
+
+        /** The number of reads up to which a run on one module takes riders, the most recurring
+         * reads an ordinary one-shot waits for, and the size of the chunks in which [start]
+         * makes the steps of one module due together; one less is the most riders in a row
+         * that go ahead of a due entry of another module. See [scheduleNext]. */
+        const val MAX_RECURRING_RUN = 8
+
+        /** The slack of a step's schedule is this fraction of its interval. */
+        private const val SLACK_INTERVAL_DIVISOR = 10
+
+        /** Upper bound of [slackMs], which a long interval's tenth would exceed. */
+        private const val MAX_SLACK_MS = 5_000L
+
+        /** How far [step]'s schedule may give way to the reads of a run, see [scheduleNext]:
+         * how long before it is due the step may be read as a rider, and how long riders may
+         * hold back its own turn. */
+        private fun slackMs(step: ObdStepMessage): Long =
+            minOf(step.intervalMs / SLACK_INTERVAL_DIVISOR, MAX_SLACK_MS)
 
         /** Outcomes of a run-once step that say nothing about the vehicle: the link or the adapter
          * write failed, or the poller stopped. The step does not count as run. */
