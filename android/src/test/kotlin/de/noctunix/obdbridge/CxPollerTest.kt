@@ -1907,6 +1907,23 @@ class CxPollerTest {
         assertEquals(listOf("ATSH710", "ATFCSH710", "222AB8"), transport.writesUntil("222AB8", from))
     }
 
+    @Test
+    fun aOneShotBatchThatReplacesTheSetupOfTheActiveModuleGetsItsOwnSetupBeforeItsRead() {
+        val clock = FakeClock()
+        val (poller, transport) = setupTrackingPoller(listOf(appModule("p1", requestHeader = "710", responseHeader = "77A")), clock)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p1", command = "222AC0", responseHeader = "77B", intervalMs = 0L, priority = false, runOnce = false)
+
+        poller.start(listOf(recurring))
+        assertEquals(appModuleSetup("710", "77A") + "222AB8", transport.writes)
+
+        poller.enqueueOneShot(listOf(appModule("p1", requestHeader = "711", responseHeader = "77B")), listOf(oneShot))
+        val from = transport.writes.size
+        drive(clock, until = { "222AC0" in transport.writes })
+
+        assertEquals(listOf("ATSH711", "ATCRA77B", "ATFCSH711", "222AC0"), transport.writesUntil("222AC0", from))
+    }
+
     private fun slowModule() = appModule("t", requestHeader = "70B", responseHeader = "775").let {
         it.copy(setup = it.setup + listOf("ATAT0", "ATST7D"))
     }

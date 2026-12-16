@@ -282,6 +282,10 @@ class CxPoller(
      * instead of letting its late callback vanish. */
     private var inFlightOneShot: QueuedStep? = null
     private var activeModuleId: String? = null
+
+    /** The setup [activeModuleId] was selected with. [enqueueOneShot] can replace a module's
+     * setup while that module is active; its next read then needs the new one first. */
+    private var activeModuleSetup: List<String>? = null
     private val adapterSetup = AdapterSetupTracker()
 
     /** Whether any module sets its own timing; until one does, timing commands are never sent,
@@ -467,6 +471,7 @@ class CxPoller(
      * with it: there is no active module left to stay on. */
     private fun forgetAdapterState() {
         activeModuleId = null
+        activeModuleSetup = null
         recurringRun.clear()
         adapterSetup.clear()
         appliedTiming = null
@@ -685,13 +690,13 @@ class CxPoller(
 
     /** [moduleFor]'s module (the given or already-planned one — see [enqueueOneShot]'s own doc
      * comment) is re-selected via [runModuleSetup] only if it is not already the adapter's
-     * active module; shared by [runEntry] and [runOneShot] since a one-shot step addresses its
-     * module exactly like a planned step does and must go through the identical
-     * switch-then-run sequence, satisfying "a protocol switch between modules is handled like
-     * planned modules" for one-shot steps too. */
+     * active module with this very setup; shared by [runEntry] and [runOneShot] since a
+     * one-shot step addresses its module exactly like a planned step does and must go through
+     * the identical switch-then-run sequence, satisfying "a protocol switch between modules is
+     * handled like planned modules" for one-shot steps too. */
     private fun ensureModuleSelected(moduleId: String, onDone: (Boolean) -> Unit) {
         val module = moduleFor(moduleId)
-        if (module != null && activeModuleId != module.moduleId) {
+        if (module != null && (activeModuleId != module.moduleId || activeModuleSetup != module.setup)) {
             runModuleSetup(module) { ok ->
                 if (stopped) return@runModuleSetup
                 // On failure, `activeModuleId` must not keep its *previous* value either — the
@@ -699,6 +704,7 @@ class CxPoller(
                 // already have gone out), so neither the old nor the new module can be assumed
                 // selected; the next poll re-sends setup for whatever module it needs next.
                 activeModuleId = if (ok) module.moduleId else null
+                activeModuleSetup = if (ok) module.setup else null
                 onDone(ok)
             }
         } else {
