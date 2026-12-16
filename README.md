@@ -195,10 +195,34 @@ Pairing again clears the pause.
 **Draining auto sessions.** No Dart code runs when native starts a
 recording, so the host finds them later: `pendingAutoSessions()` lists every
 automatically started recording not yet acknowledged (session id, buffer
-path, start, and end time and reason once ended; a start that failed shows
-up ended with its reason and nothing on disk). Import the buffers, then call
-`acknowledgeAutoSession(sessionId)` for each. The list is kept across
-restarts and bounded to the newest 100.
+path, start, and once ended its end time, `endCause` and `endReason`). Import
+the buffers, then call `acknowledgeAutoSession(sessionId)` for each. The list
+is kept across restarts and bounded to the newest 100.
+
+`failedStart` marks a start that never became a recording: there is nothing
+to import, even if a partly written buffer file was left behind. `endCause`
+(`ObdAutoSessionEndCauseMessage`) says why it ended; branch on it, never on
+`endReason`, which is diagnostic text only:
+
+| Cause | `failedStart` | Meaning |
+|---|---|---|
+| `vehicleIdle` | no | no data on any signal for the idle limit; the car is parked |
+| `vehicleUnreachable` | no | the link dropped and did not come back within the idle limit |
+| `userStop` | no | stop action or `stopRecording` |
+| `maxDuration`, `bufferLimit` | no | `maxRecordingMs` / `maxBufferBytes` reached |
+| `adapterInitFailed` | no | the plan's `init` sequence failed |
+| `connectionLost` | no | the link dropped and the reconnect attempts ran out |
+| `processEnded` | no | the process died without a clean stop; the buffer holds what was flushed |
+| `bufferWriteFailed` | either | the buffer file could not be opened or written |
+| `serviceDestroyed` | either | the system destroyed the recording service |
+| `adapterUnreachable` | yes | the paired adapter did not answer within the connect attempts |
+| `adapterUnpaired` | yes | no pairing, or it was removed while connecting |
+| `bluetoothUnavailable` | yes | Bluetooth off or the connect permission missing |
+| `stoppedBeforeConnect` | yes | stopped, or the adapter forgotten, while still connecting |
+| `foregroundStartRefused` | yes | the platform refused the foreground service |
+| `noConnection` | yes | the connection was not usable for recording |
+| `startIncomplete` | yes | the process ended before the start got far enough to record |
+| `unknown` | either | stored by an older version under an unrecognized reason, or by a newer one |
 
 "Disappeared" never stops anything. A connected CX stops advertising, so the
 system reports it gone in the middle of every trip and unbinds the service a

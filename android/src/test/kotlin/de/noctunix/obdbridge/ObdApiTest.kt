@@ -794,11 +794,14 @@ class ObdApiTest {
         assertNull(listed.endedAtEpochMs)
 
         api.consumePendingRecordingRequest()
-        api.onRecordingEnded(started.sessionId, "vehicle idle", AutoEndCause.IDLE_STOP, linkReleased = true)
+        api.onRecordingEnded(started.sessionId, "vehicle idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, linkReleased = true)
         api.onAdapterPresence(true)
 
         assertNull("an appearance right after an automatic recording ended must not start another", api.peekPendingRecordingRequest())
-        assertEquals("vehicle idle", api.pendingAutoSessions().single().endReason)
+        val ended = api.pendingAutoSessions().single()
+        assertEquals("vehicle idle", ended.endReason)
+        assertEquals(ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, ended.endCause)
+        assertFalse(ended.failedStart)
 
         api.acknowledgeAutoSession(started.sessionId)
         assertTrue(api.pendingAutoSessions().isEmpty())
@@ -813,9 +816,12 @@ class ObdApiTest {
         api.onAdapterPresence(true)
         val started = api.consumePendingRecordingRequest()!!
 
-        api.onAutoStartFailed(started.sessionId, "paired adapter not reachable")
+        api.onAutoStartFailed(started.sessionId, "paired adapter not reachable", ObdAutoSessionEndCauseMessage.ADAPTER_UNREACHABLE)
 
-        assertEquals("paired adapter not reachable", api.pendingAutoSessions().single().endReason)
+        val failed = api.pendingAutoSessions().single()
+        assertEquals("paired adapter not reachable", failed.endReason)
+        assertEquals(ObdAutoSessionEndCauseMessage.ADAPTER_UNREACHABLE, failed.endCause)
+        assertTrue(failed.failedStart)
         assertNull(store.autoStartSuppression)
     }
 
@@ -825,7 +831,7 @@ class ObdApiTest {
         val store = freshStore(context)
         val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock(), context, store)
 
-        api.onRecordingEnded("manual-session", "stopped by user", AutoEndCause.USER_STOP, linkReleased = true)
+        api.onRecordingEnded("manual-session", "stopped by user", ObdAutoSessionEndCauseMessage.USER_STOP, linkReleased = true)
 
         assertNull(store.autoStartSuppression)
         assertTrue(api.pendingAutoSessions().isEmpty())
@@ -900,11 +906,11 @@ class ObdApiTest {
         val store = freshStore(context)
         val (api, started) = apiWithAutoSession(context, store)
 
-        api.onRecordingEnded(started.sessionId, "reconnect attempts exhausted", AutoEndCause.OTHER, linkReleased = true)
+        api.onRecordingEnded(started.sessionId, "reconnect attempts exhausted", ObdAutoSessionEndCauseMessage.CONNECTION_LOST, linkReleased = true)
         assertNull(store.autoStartSuppression)
 
         val (api2, started2) = apiWithAutoSession(context, store)
-        api2.onRecordingEnded(started2.sessionId, "vehicle idle", AutoEndCause.IDLE_STOP, linkReleased = true)
+        api2.onRecordingEnded(started2.sessionId, "vehicle idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, linkReleased = true)
         assertTrue(store.autoStartSuppression != null)
     }
 
@@ -914,12 +920,12 @@ class ObdApiTest {
         val store = freshStore(context)
         val (api, started) = apiWithAutoSession(context, store)
 
-        api.onRecordingEnded(started.sessionId, "vehicle idle", AutoEndCause.IDLE_STOP, linkReleased = false)
+        api.onRecordingEnded(started.sessionId, "vehicle idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, linkReleased = false)
         assertNull(store.autoStartSuppression)
 
         val (api2, started2) = apiWithAutoSession(context, store)
         store.clearPairing()
-        api2.onRecordingEnded(started2.sessionId, "vehicle idle", AutoEndCause.IDLE_STOP, linkReleased = true)
+        api2.onRecordingEnded(started2.sessionId, "vehicle idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, linkReleased = true)
         assertNull(store.autoStartSuppression)
     }
 
@@ -936,6 +942,7 @@ class ObdApiTest {
         awaitResult<ObdCompanionStatusMessage> { api.forgetAdapter(it) }
         assertNull(api.peekPendingRecordingRequest())
         assertEquals("stopped before the adapter connected", api.pendingAutoSessions().single().endReason)
+        assertEquals(ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT, api.pendingAutoSessions().single().endCause)
         assertNull(store.autoStartSuppression)
 
         store.savePairing(samplePairing())
@@ -1013,6 +1020,10 @@ class ObdApiTest {
         val read = api.pendingAutoSessions().associateBy { it.sessionId }
         assertEquals("process ended without a clean stop", read["interrupted"]?.endReason)
         assertEquals("start did not complete", read["never-started"]?.endReason)
+        assertEquals(ObdAutoSessionEndCauseMessage.PROCESS_ENDED, read["interrupted"]?.endCause)
+        assertEquals(false, read["interrupted"]?.failedStart)
+        assertEquals(ObdAutoSessionEndCauseMessage.START_INCOMPLETE, read["never-started"]?.endCause)
+        assertEquals(true, read["never-started"]?.failedStart)
     }
 
     @Test

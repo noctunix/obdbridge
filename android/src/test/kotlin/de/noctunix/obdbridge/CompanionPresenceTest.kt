@@ -228,9 +228,8 @@ class CompanionPresenceTest {
 
     @Test
     fun onlyIdleAndUserStopsCountAsTheCarBeingParked() {
-        assertTrue(AutoEndCause.IDLE_STOP.suppressesNextStart)
-        assertTrue(AutoEndCause.USER_STOP.suppressesNextStart)
-        assertFalse(AutoEndCause.OTHER.suppressesNextStart)
+        val suppressing = ObdAutoSessionEndCauseMessage.entries.filter { it.suppressesNextStart }
+        assertEquals(listOf(ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, ObdAutoSessionEndCauseMessage.USER_STOP), suppressing)
     }
 
     @Test

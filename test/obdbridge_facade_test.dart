@@ -63,6 +63,15 @@ class _FakeNativeObdApi extends NativeObdApi {
       bufferFilePath: '/b/s1.jsonl',
       startedAtEpochMs: 1,
     ),
+    ObdAutoSessionMessage(
+      sessionId: 's2',
+      bufferFilePath: '/b/s2.jsonl',
+      startedAtEpochMs: 2,
+      endedAtEpochMs: 3,
+      endReason: 'paired adapter not reachable',
+      endCause: ObdAutoSessionEndCauseMessage.adapterUnreachable,
+      failedStart: true,
+    ),
   ];
 
   @override
@@ -359,10 +368,40 @@ void main() {
       final fake = _FakeNativeObdApi();
       final bridge = ObdBridge(_AllowAllPolicy(), nativeApi: fake);
 
-      expect((await bridge.pendingAutoSessions()).single.sessionId, 's1');
+      final sessions = await bridge.pendingAutoSessions();
+      expect(sessions.map((s) => s.sessionId), ['s1', 's2']);
+      expect(sessions[0].endCause, isNull);
+      expect(sessions[0].failedStart, isFalse);
+      expect(
+        sessions[1].endCause,
+        ObdAutoSessionEndCauseMessage.adapterUnreachable,
+      );
+      expect(sessions[1].failedStart, isTrue);
       await bridge.acknowledgeAutoSession('s1');
 
       expect(fake.lastAcknowledgedAutoSession, 's1');
+    });
+
+    test('every end cause survives the channel codec', () {
+      const codec = NativeObdApi.pigeonChannelCodec;
+      for (final cause in ObdAutoSessionEndCauseMessage.values) {
+        final sent = ObdAutoSessionMessage(
+          sessionId: 's',
+          bufferFilePath: '/b/s.jsonl',
+          startedAtEpochMs: 1,
+          endedAtEpochMs: 2,
+          endReason: cause.name,
+          endCause: cause,
+          failedStart: cause.index.isEven,
+        );
+
+        final received =
+            codec.decodeMessage(codec.encodeMessage(sent))
+                as ObdAutoSessionMessage;
+
+        expect(received, sent);
+        expect(received.endCause, cause);
+      }
     });
   });
 

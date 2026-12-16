@@ -136,7 +136,7 @@ class CxRecordingService : Service() {
         // without ever reaching `startForeground` is the documented "did not then call
         // Service.startForeground()" crash, regardless of how early a later check fails.
         if (!startForegroundSafely(pending?.notification, connecting = connectFirst)) {
-            obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "foreground service start refused") }
+            obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "foreground service start refused", ObdAutoSessionEndCauseMessage.FOREGROUND_START_REFUSED) }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -147,7 +147,7 @@ class CxRecordingService : Service() {
         // A presence start must never fall back to whatever connection happens to exist.
         val handle = obd.pairedAdapterHandle()
         when {
-            handle == null -> failAwaitedStart(obd, "no paired adapter")
+            handle == null -> failAwaitedStart(obd, "no paired adapter", ObdAutoSessionEndCauseMessage.ADAPTER_UNPAIRED)
             obd.isConnectedTo(handle) -> beginPendingOrStop(obd)
             else -> {
                 awaitingConnection = true
@@ -163,7 +163,7 @@ class CxRecordingService : Service() {
     private fun attemptConnect(obd: ObdApi, handle: String, limits: ObdLimitsMessage) {
         if (!awaitingConnection) return
         if (obd.pairedAdapterHandle() != handle) {
-            failAwaitedStart(obd, "pairing removed")
+            failAwaitedStart(obd, "pairing removed", ObdAutoSessionEndCauseMessage.ADAPTER_UNPAIRED)
             return
         }
         if (obd.isConnectedTo(handle)) {
@@ -173,7 +173,7 @@ class CxRecordingService : Service() {
         }
         // Retrying cannot fix either of these; the user has to.
         if (!obd.canAttemptConnect()) {
-            failAwaitedStart(obd, "bluetooth off or permission missing")
+            failAwaitedStart(obd, "bluetooth off or permission missing", ObdAutoSessionEndCauseMessage.BLUETOOTH_UNAVAILABLE)
             return
         }
         attemptInFlight = true
@@ -197,7 +197,7 @@ class CxRecordingService : Service() {
                 maxMs = limits.reconnectBackoffMaxMs,
             )
             if (delay == null) {
-                failAwaitedStart(obd, "paired adapter not reachable")
+                failAwaitedStart(obd, "paired adapter not reachable", ObdAutoSessionEndCauseMessage.ADAPTER_UNREACHABLE)
             } else {
                 retryTarget = Triple(obd, handle, limits)
                 handler.postDelayed(connectRetry, delay)
@@ -217,9 +217,9 @@ class CxRecordingService : Service() {
         beginPendingOrStop(obd)
     }
 
-    private fun failAwaitedStart(obd: ObdApi, reason: String) {
+    private fun failAwaitedStart(obd: ObdApi, reason: String, cause: ObdAutoSessionEndCauseMessage) {
         endAwaiting(obd)
-        obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, reason) }
+        obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, reason, cause) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -240,7 +240,7 @@ class CxRecordingService : Service() {
         val attemptWasInFlight = attemptInFlight
         attemptInFlight = false
         endAwaiting(obd)
-        obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "stopped before the adapter connected") }
+        obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "stopped before the adapter connected", ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT) }
         if (byUser) obd.suppressNextAutoStart()
         if (attemptWasInFlight) obd.disconnect { }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -264,8 +264,13 @@ class CxRecordingService : Service() {
      * recording last reported (or plain idle), for a start it was already told succeeded. The
      * caller is expected to match this against the `sessionId` it just tried to start, not
      * assume every `interrupted` state belongs to it. */
-    private fun reportFailedStart(obd: ObdApi, startRequest: ObdStartRecordingRequest, reason: String) {
-        obd.onAutoStartFailed(startRequest.sessionId, reason)
+    private fun reportFailedStart(
+        obd: ObdApi,
+        startRequest: ObdStartRecordingRequest,
+        reason: String,
+        cause: ObdAutoSessionEndCauseMessage,
+    ) {
+        obd.onAutoStartFailed(startRequest.sessionId, reason, cause)
         obd.reportRecordingEnded(
             CxRecordingState(
                 sessionId = startRequest.sessionId,
@@ -285,14 +290,14 @@ class CxRecordingService : Service() {
             val attemptWasInFlight = attemptInFlight
             attemptInFlight = false
             endAwaiting(obd)
-            obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "service destroyed before the adapter connected") }
+            obd.consumePendingRecordingRequest()?.let { reportFailedStart(obd, it, "service destroyed before the adapter connected", ObdAutoSessionEndCauseMessage.SERVICE_DESTROYED) }
             if (attemptWasInFlight) obd.disconnect { }
         }
         // Unconditional, unlike a plain "mark interrupted and stop": `recordingOwner`/the
         // disconnect listener on `ObdApi` must never keep pointing at a destroyed instance —
         // doing so would hang `recordingState()` on this recording's last phase and reject every
         // later `startRecording` for the rest of the process's life.
-        endRecordingInternal(CxRecordingPhase.INTERRUPTED, "service destroyed")
+        endRecordingInternal(CxRecordingPhase.INTERRUPTED, "service destroyed", ObdAutoSessionEndCauseMessage.SERVICE_DESTROYED)
         if (stopReceiverRegistered) {
             try {
                 unregisterReceiver(stopReceiver)
@@ -326,7 +331,7 @@ class CxRecordingService : Service() {
         val commandSession = obd.prepareConnectionForRecording(plan.limits.maxResponseBytes.toInt())
         val timebase = obd.currentTimebase()
         if (commandSession == null || timebase == null) {
-            reportFailedStart(obd, startRequest, "no usable connection to record over")
+            reportFailedStart(obd, startRequest, "no usable connection to record over", ObdAutoSessionEndCauseMessage.NO_CONNECTION)
             return false
         }
 
@@ -343,12 +348,12 @@ class CxRecordingService : Service() {
                 )
             }
         } catch (e: Exception) {
-            reportFailedStart(obd, startRequest, "could not open the buffer file")
+            reportFailedStart(obd, startRequest, "could not open the buffer file", ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED)
             return false
         }
         if (bufferWriter.failed) {
             bufferWriter.close()
-            reportFailedStart(obd, startRequest, "could not write the buffer file header")
+            reportFailedStart(obd, startRequest, "could not write the buffer file header", ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED)
             return false
         }
 
@@ -376,7 +381,7 @@ class CxRecordingService : Service() {
 
         if (plan.limits.maxRecordingMs > 0) {
             handler.postDelayed(
-                { endRecordingInternal(CxRecordingPhase.STOPPED, "maximum recording duration reached") },
+                { endRecordingInternal(CxRecordingPhase.STOPPED, "maximum recording duration reached", ObdAutoSessionEndCauseMessage.MAX_DURATION) },
                 plan.limits.maxRecordingMs,
             )
         }
@@ -384,7 +389,7 @@ class CxRecordingService : Service() {
         runAdapterSequence(commandSession, plan.init, plan.limits.adapterStepDeadlineMs) { ok ->
             if (sessionId != startRequest.sessionId) return@runAdapterSequence
             if (!ok) {
-                endRecordingInternal(CxRecordingPhase.INTERRUPTED, "adapter initialization failed")
+                endRecordingInternal(CxRecordingPhase.INTERRUPTED, "adapter initialization failed", ObdAutoSessionEndCauseMessage.ADAPTER_INIT_FAILED)
                 return@runAdapterSequence
             }
             startPolling(obd, startRequest, commandSession, timebase)
@@ -425,7 +430,7 @@ class CxRecordingService : Service() {
             runOnceLedger = runOnceLedger,
             onConsecutiveFailuresExceeded = { stopped -> onConsecutiveFailuresExceeded(obd, stopped) },
             onIdleVehicleDetected = {
-                endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", cause = AutoEndCause.IDLE_STOP)
+                endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE)
             },
             sink = { exchange -> onExchange(exchange, timebase.first) },
         )
@@ -475,9 +480,9 @@ class CxRecordingService : Service() {
             )
         }
         if (bufferWriter.failed) {
-            endRecordingInternal(CxRecordingPhase.INTERRUPTED, "buffer write failed", writeFailed = true)
+            endRecordingInternal(CxRecordingPhase.INTERRUPTED, "buffer write failed", ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED, writeFailed = true)
         } else if (bufferWriter.limitReached) {
-            endRecordingInternal(CxRecordingPhase.STOPPED, "buffer size limit reached")
+            endRecordingInternal(CxRecordingPhase.STOPPED, "buffer size limit reached", ObdAutoSessionEndCauseMessage.BUFFER_LIMIT)
         }
     }
 
@@ -546,7 +551,7 @@ class CxRecordingService : Service() {
         val plan = request?.plan ?: return
         val handleAddr = adapterHandle
         if (handleAddr == null) {
-            endRecordingInternal(CxRecordingPhase.INTERRUPTED, "no adapter handle to reconnect to")
+            endRecordingInternal(CxRecordingPhase.INTERRUPTED, "no adapter handle to reconnect to", ObdAutoSessionEndCauseMessage.CONNECTION_LOST)
             return
         }
         val giveUp = reconnectGiveUp(
@@ -556,7 +561,7 @@ class CxRecordingService : Service() {
             idleVehicleStopAfterMs = plan.limits.idleVehicleStopAfterMs,
         )
         if (giveUp != null) {
-            endRecordingInternal(giveUp.phase, giveUp.reason)
+            endRecordingInternal(giveUp.phase, giveUp.reason, giveUp.cause)
             return
         }
         val backoffMs = nextBackoffMs(plan)
@@ -657,7 +662,7 @@ class CxRecordingService : Service() {
             if (awaitingConnection) {
                 abortAwaitingConnection(byUser = true)
             } else {
-                endRecordingInternal(CxRecordingPhase.STOPPED, "stopped by user", cause = AutoEndCause.USER_STOP)
+                endRecordingInternal(CxRecordingPhase.STOPPED, "stopped by user", ObdAutoSessionEndCauseMessage.USER_STOP)
             }
         }
     }
@@ -671,8 +676,8 @@ class CxRecordingService : Service() {
     private fun endRecordingInternal(
         endPhase: CxRecordingPhase,
         reason: String,
+        cause: ObdAutoSessionEndCauseMessage,
         writeFailed: Boolean = false,
-        cause: AutoEndCause = AutoEndCause.OTHER,
     ) {
         if (sessionId == null || ending) return
         ending = true
@@ -853,9 +858,9 @@ class CxRecordingService : Service() {
             idleVehicleStopAfterMs: Long,
         ): ReconnectGiveUp? = when {
             attempts >= maxAttempts ->
-                ReconnectGiveUp(CxRecordingPhase.INTERRUPTED, "reconnect attempts exhausted")
+                ReconnectGiveUp(CxRecordingPhase.INTERRUPTED, "reconnect attempts exhausted", ObdAutoSessionEndCauseMessage.CONNECTION_LOST)
             gapMs >= idleVehicleStopAfterMs ->
-                ReconnectGiveUp(CxRecordingPhase.STOPPED, "vehicle unreachable, no reconnect within the idle limit")
+                ReconnectGiveUp(CxRecordingPhase.STOPPED, "vehicle unreachable, no reconnect within the idle limit", ObdAutoSessionEndCauseMessage.VEHICLE_UNREACHABLE)
             else -> null
         }
 
@@ -890,7 +895,7 @@ class CxRecordingService : Service() {
 }
 
 /** Why [CxRecordingService.reconnectGiveUp] ends a recording instead of retrying. */
-internal data class ReconnectGiveUp(val phase: CxRecordingPhase, val reason: String)
+internal data class ReconnectGiveUp(val phase: CxRecordingPhase, val reason: String, val cause: ObdAutoSessionEndCauseMessage)
 
 /** [CxRecordingService.consecutiveFailuresOutcome]'s result: [gapReason] is what gets logged;
  * [escalate] tells the caller whether to also force a disconnect-and-reconnect. */

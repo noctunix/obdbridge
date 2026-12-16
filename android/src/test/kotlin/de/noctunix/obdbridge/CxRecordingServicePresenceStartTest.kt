@@ -53,7 +53,15 @@ class CxRecordingServicePresenceStartTest {
         return controller to pending
     }
 
-    private fun reasonOf(sessionId: String) = api.pendingAutoSessions().single { it.sessionId == sessionId }.endReason
+    private fun entryOf(sessionId: String) = api.pendingAutoSessions().single { it.sessionId == sessionId }
+
+    private fun reasonOf(sessionId: String) = entryOf(sessionId).endReason
+
+    private fun assertFailedStart(sessionId: String, cause: ObdAutoSessionEndCauseMessage) {
+        val entry = entryOf(sessionId)
+        assertEquals(cause, entry.endCause)
+        assertTrue(entry.failedStart)
+    }
 
     @Test
     fun theServiceWaitsForTheConnectionWithThePendingRequestHeld() {
@@ -74,6 +82,7 @@ class CxRecordingServicePresenceStartTest {
         assertNull(api.peekPendingRecordingRequest())
         assertNull(api.pendingStartOwner)
         assertEquals("stopped before the adapter connected", reasonOf(pending.sessionId))
+        assertFailedStart(pending.sessionId, ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT)
         assertNotNull(store.autoStartSuppression)
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
     }
@@ -99,6 +108,7 @@ class CxRecordingServicePresenceStartTest {
 
         assertNull(api.peekPendingRecordingRequest())
         assertEquals("stopped before the adapter connected", reasonOf(pending.sessionId))
+        assertFailedStart(pending.sessionId, ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT)
         assertNull(store.autoStartSuppression)
         assertNull(store.pairing)
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
@@ -113,6 +123,7 @@ class CxRecordingServicePresenceStartTest {
         assertNull(api.peekPendingRecordingRequest())
         assertNull(api.pendingStartOwner)
         assertEquals("service destroyed before the adapter connected", reasonOf(pending.sessionId))
+        assertFailedStart(pending.sessionId, ObdAutoSessionEndCauseMessage.SERVICE_DESTROYED)
     }
 
     @Test
@@ -129,6 +140,7 @@ class CxRecordingServicePresenceStartTest {
 
         assertNull(api.peekPendingRecordingRequest())
         assertEquals("no paired adapter", reasonOf(pending.sessionId))
+        assertFailedStart(pending.sessionId, ObdAutoSessionEndCauseMessage.ADAPTER_UNPAIRED)
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
     }
 
@@ -140,6 +152,7 @@ class CxRecordingServicePresenceStartTest {
 
         assertNull(api.peekPendingRecordingRequest())
         assertEquals("bluetooth off or permission missing", reasonOf(pending.sessionId))
+        assertFailedStart(pending.sessionId, ObdAutoSessionEndCauseMessage.BLUETOOTH_UNAVAILABLE)
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
     }
 }

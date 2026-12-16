@@ -346,6 +346,72 @@ enum class ObdOneShotEnqueueResultMessage(val raw: Int) {
 }
 
 /**
+ * Why an automatically started recording ended, or why it never began.
+ * Causes marked "Start" only occur with [ObdAutoSessionMessage.failedStart]
+ * set, causes marked "Recording" only without it; the rest occur with
+ * either.
+ */
+enum class ObdAutoSessionEndCauseMessage(val raw: Int) {
+  /**
+   * Recording: no signal returned data for the plan's idle limit; the car
+   * is parked.
+   */
+  VEHICLE_IDLE(0),
+  /**
+   * Recording: the link dropped and no reconnect succeeded within the idle
+   * limit.
+   */
+  VEHICLE_UNREACHABLE(1),
+  /** Recording: the notification's stop action or [NativeObdApi.stopRecording]. */
+  USER_STOP(2),
+  /** Recording: [ObdLimitsMessage.maxRecordingMs] was reached. */
+  MAX_DURATION(3),
+  /** Recording: [ObdLimitsMessage.maxBufferBytes] was reached. */
+  BUFFER_LIMIT(4),
+  /** The buffer file could not be opened or written. */
+  BUFFER_WRITE_FAILED(5),
+  /** Recording: the plan's `init` sequence failed. */
+  ADAPTER_INIT_FAILED(6),
+  /** Recording: the link dropped and the reconnect attempts were exhausted. */
+  CONNECTION_LOST(7),
+  /** The recording service was destroyed. */
+  SERVICE_DESTROYED(8),
+  /**
+   * Recording: the process died without a clean stop; the buffer holds
+   * everything flushed until then.
+   */
+  PROCESS_ENDED(9),
+  /** Start: the paired adapter did not answer within the connect attempts. */
+  ADAPTER_UNREACHABLE(10),
+  /** Start: there was no pairing, or it was removed while connecting. */
+  ADAPTER_UNPAIRED(11),
+  /** Start: Bluetooth is off or the connect permission is missing. */
+  BLUETOOTH_UNAVAILABLE(12),
+  /**
+   * Start: stopped (by the user or by [NativeObdApi.forgetAdapter]) while
+   * the adapter was still connecting.
+   */
+  STOPPED_BEFORE_CONNECT(13),
+  /** Start: the platform refused to start the foreground service. */
+  FOREGROUND_START_REFUSED(14),
+  /** Start: the connection was not usable for recording. */
+  NO_CONNECTION(15),
+  /** Start: the process ended before the start got far enough to record. */
+  START_INCOMPLETE(16),
+  /**
+   * Not recorded: stored by an older version under a reason text this one
+   * does not map, or by a newer version with a cause this one lacks.
+   */
+  UNKNOWN(17);
+
+  companion object {
+    fun ofRaw(raw: Int): ObdAutoSessionEndCauseMessage? {
+      return values().firstOrNull { it.raw == raw }
+    }
+  }
+}
+
+/**
  * Native platform capability report for the OBD transport.
  * Reported, never assumed — the UI and any later recording orchestration
  * branch on this instead of `Platform.isIOS`.
@@ -1454,8 +1520,12 @@ data class ObdAutoSessionMessage (
   val startedAtEpochMs: Long,
   /** `null` while the recording may still be running. */
   val endedAtEpochMs: Long? = null,
-  /** Why it ended, or why it never began (e.g. the adapter was unreachable). */
-  val endReason: String? = null
+  /** Diagnostic text for [endCause], not meant to be matched on. */
+  val endReason: String? = null,
+  /** Set exactly when [endedAtEpochMs] is. */
+  val endCause: ObdAutoSessionEndCauseMessage? = null,
+  /** The recording never began, so there is nothing to import. */
+  val failedStart: Boolean
 )
  {
   companion object {
@@ -1465,7 +1535,9 @@ data class ObdAutoSessionMessage (
       val startedAtEpochMs = pigeonVar_list[2] as Long
       val endedAtEpochMs = pigeonVar_list[3] as Long?
       val endReason = pigeonVar_list[4] as String?
-      return ObdAutoSessionMessage(sessionId, bufferFilePath, startedAtEpochMs, endedAtEpochMs, endReason)
+      val endCause = pigeonVar_list[5] as ObdAutoSessionEndCauseMessage?
+      val failedStart = pigeonVar_list[6] as Boolean
+      return ObdAutoSessionMessage(sessionId, bufferFilePath, startedAtEpochMs, endedAtEpochMs, endReason, endCause, failedStart)
     }
   }
   fun toList(): List<Any?> {
@@ -1475,6 +1547,8 @@ data class ObdAutoSessionMessage (
       startedAtEpochMs,
       endedAtEpochMs,
       endReason,
+      endCause,
+      failedStart,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -1485,7 +1559,7 @@ data class ObdAutoSessionMessage (
       return true
     }
     val other = other as ObdAutoSessionMessage
-    return ObdApiPigeonUtils.deepEquals(this.sessionId, other.sessionId) && ObdApiPigeonUtils.deepEquals(this.bufferFilePath, other.bufferFilePath) && ObdApiPigeonUtils.deepEquals(this.startedAtEpochMs, other.startedAtEpochMs) && ObdApiPigeonUtils.deepEquals(this.endedAtEpochMs, other.endedAtEpochMs) && ObdApiPigeonUtils.deepEquals(this.endReason, other.endReason)
+    return ObdApiPigeonUtils.deepEquals(this.sessionId, other.sessionId) && ObdApiPigeonUtils.deepEquals(this.bufferFilePath, other.bufferFilePath) && ObdApiPigeonUtils.deepEquals(this.startedAtEpochMs, other.startedAtEpochMs) && ObdApiPigeonUtils.deepEquals(this.endedAtEpochMs, other.endedAtEpochMs) && ObdApiPigeonUtils.deepEquals(this.endReason, other.endReason) && ObdApiPigeonUtils.deepEquals(this.endCause, other.endCause) && ObdApiPigeonUtils.deepEquals(this.failedStart, other.failedStart)
   }
 
   override fun hashCode(): Int {
@@ -1495,6 +1569,8 @@ data class ObdAutoSessionMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.startedAtEpochMs)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.endedAtEpochMs)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.endReason)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.endCause)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.failedStart)
     return result
   }
 }
@@ -1542,81 +1618,86 @@ private open class ObdApiPigeonCodec : StandardMessageCodec() {
         }
       }
       137.toByte() -> {
-        return (readValue(buffer) as? List<Any?>)?.let {
-          ObdCapabilitiesMessage.fromList(it)
+        return (readValue(buffer) as Long?)?.let {
+          ObdAutoSessionEndCauseMessage.ofRaw(it.toInt())
         }
       }
       138.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdAdapterMessage.fromList(it)
+          ObdCapabilitiesMessage.fromList(it)
         }
       }
       139.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdLinkStateMessage.fromList(it)
+          ObdAdapterMessage.fromList(it)
         }
       }
       140.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdModuleMessage.fromList(it)
+          ObdLinkStateMessage.fromList(it)
         }
       }
       141.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdStepMessage.fromList(it)
+          ObdModuleMessage.fromList(it)
         }
       }
       142.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdLimitsMessage.fromList(it)
+          ObdStepMessage.fromList(it)
         }
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdPlanMessage.fromList(it)
+          ObdLimitsMessage.fromList(it)
         }
       }
       144.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdSignalExchangeMessage.fromList(it)
+          ObdPlanMessage.fromList(it)
         }
       }
       145.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdLiveStateMessage.fromList(it)
+          ObdSignalExchangeMessage.fromList(it)
         }
       }
       146.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingNotificationMessage.fromList(it)
+          ObdLiveStateMessage.fromList(it)
         }
       }
       147.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdBridgeConfigMessage.fromList(it)
+          ObdRecordingNotificationMessage.fromList(it)
         }
       }
       148.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingOptionsMessage.fromList(it)
+          ObdBridgeConfigMessage.fromList(it)
         }
       }
       149.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdStartRecordingRequest.fromList(it)
+          ObdRecordingOptionsMessage.fromList(it)
         }
       }
       150.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingStateMessage.fromList(it)
+          ObdStartRecordingRequest.fromList(it)
         }
       }
       151.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdCompanionStatusMessage.fromList(it)
+          ObdRecordingStateMessage.fromList(it)
         }
       }
       152.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ObdCompanionStatusMessage.fromList(it)
+        }
+      }
+      153.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           ObdAutoSessionMessage.fromList(it)
         }
@@ -1658,68 +1739,72 @@ private open class ObdApiPigeonCodec : StandardMessageCodec() {
         stream.write(136)
         writeValue(stream, value.raw.toLong())
       }
-      is ObdCapabilitiesMessage -> {
+      is ObdAutoSessionEndCauseMessage -> {
         stream.write(137)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is ObdAdapterMessage -> {
+      is ObdCapabilitiesMessage -> {
         stream.write(138)
         writeValue(stream, value.toList())
       }
-      is ObdLinkStateMessage -> {
+      is ObdAdapterMessage -> {
         stream.write(139)
         writeValue(stream, value.toList())
       }
-      is ObdModuleMessage -> {
+      is ObdLinkStateMessage -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is ObdStepMessage -> {
+      is ObdModuleMessage -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is ObdLimitsMessage -> {
+      is ObdStepMessage -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is ObdPlanMessage -> {
+      is ObdLimitsMessage -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is ObdSignalExchangeMessage -> {
+      is ObdPlanMessage -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is ObdLiveStateMessage -> {
+      is ObdSignalExchangeMessage -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingNotificationMessage -> {
+      is ObdLiveStateMessage -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is ObdBridgeConfigMessage -> {
+      is ObdRecordingNotificationMessage -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingOptionsMessage -> {
+      is ObdBridgeConfigMessage -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is ObdStartRecordingRequest -> {
+      is ObdRecordingOptionsMessage -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingStateMessage -> {
+      is ObdStartRecordingRequest -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is ObdCompanionStatusMessage -> {
+      is ObdRecordingStateMessage -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is ObdAutoSessionMessage -> {
+      is ObdCompanionStatusMessage -> {
         stream.write(152)
+        writeValue(stream, value.toList())
+      }
+      is ObdAutoSessionMessage -> {
+        stream.write(153)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)

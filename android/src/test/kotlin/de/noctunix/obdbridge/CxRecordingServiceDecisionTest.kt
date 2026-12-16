@@ -59,7 +59,7 @@ class CxRecordingServiceDecisionTest {
     @Test
     fun aGapAsLongAsTheIdleLimitStopsTheRecordingDespiteAnUnlimitedAttemptsBudget() {
         assertEquals(
-            ReconnectGiveUp(CxRecordingPhase.STOPPED, "vehicle unreachable, no reconnect within the idle limit"),
+            ReconnectGiveUp(CxRecordingPhase.STOPPED, "vehicle unreachable, no reconnect within the idle limit", ObdAutoSessionEndCauseMessage.VEHICLE_UNREACHABLE),
             CxRecordingService.reconnectGiveUp(attempts = 40, maxAttempts = 100_000, gapMs = 30 * 60_000L, idleVehicleStopAfterMs = 30 * 60_000L),
         )
     }
@@ -67,7 +67,7 @@ class CxRecordingServiceDecisionTest {
     @Test
     fun anExhaustedAttemptsBudgetInterruptsEvenBeforeTheIdleLimit() {
         assertEquals(
-            ReconnectGiveUp(CxRecordingPhase.INTERRUPTED, "reconnect attempts exhausted"),
+            ReconnectGiveUp(CxRecordingPhase.INTERRUPTED, "reconnect attempts exhausted", ObdAutoSessionEndCauseMessage.CONNECTION_LOST),
             CxRecordingService.reconnectGiveUp(attempts = 20, maxAttempts = 20, gapMs = 60_000L, idleVehicleStopAfterMs = 30 * 60_000L),
         )
     }

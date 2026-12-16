@@ -134,13 +134,13 @@ class CompanionStoreTest {
         store.addAutoSession(AutoSession("s1", "/b/s1.jsonl", 10L))
         store.addAutoSession(AutoSession("s2", "/b/s2.jsonl", 20L))
 
-        assertTrue(store.finishAutoSession("s1", 30L, "idle"))
-        assertTrue(store.finishAutoSession("s1", 40L, "later"))
-        assertFalse(store.finishAutoSession("unknown", 40L, "x"))
+        assertTrue(store.finishAutoSession("s1", 30L, "idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE))
+        assertTrue(store.finishAutoSession("s1", 40L, "later", ObdAutoSessionEndCauseMessage.USER_STOP))
+        assertFalse(store.finishAutoSession("unknown", 40L, "x", ObdAutoSessionEndCauseMessage.USER_STOP))
 
         val read = CompanionStore(context).autoSessions()
         assertEquals(listOf("s1", "s2"), read.map { it.sessionId })
-        assertEquals(AutoSession("s1", "/b/s1.jsonl", 10L, 30L, "idle"), read[0])
+        assertEquals(AutoSession("s1", "/b/s1.jsonl", 10L, 30L, "idle", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE), read[0])
         assertNull(read[1].endedAtEpochMs)
     }
 
@@ -221,12 +221,75 @@ class CompanionStoreTest {
         store.addAutoSession(AutoSession("done", "/b/d", 1L, 2L, "idle"))
         store.addAutoSession(AutoSession("open", "/b/o", 3L))
 
-        store.finishOpenAutoSessions(9L, "start did not complete")
+        store.finishOpenAutoSessions(9L, "start did not complete", ObdAutoSessionEndCauseMessage.START_INCOMPLETE)
 
         val read = store.autoSessions().associateBy { it.sessionId }
         assertEquals("idle", read["done"]?.endReason)
         assertEquals(9L, read["open"]?.endedAtEpochMs)
         assertTrue(read["open"]!!.failedStart)
+        assertEquals(ObdAutoSessionEndCauseMessage.START_INCOMPLETE, read["open"]?.endCause)
+    }
+
+    @Test
+    fun everyEndCauseRoundTripsWithItsFailedStartFlag() {
+        val store = CompanionStore(context)
+        val causes = ObdAutoSessionEndCauseMessage.entries
+        causes.forEachIndexed { i, cause ->
+            store.addAutoSession(AutoSession("s$i", "/b/$i", i.toLong()))
+            store.finishAutoSession("s$i", 100L + i, "reason $i", cause, failedStart = i % 2 == 0)
+        }
+
+        val read = CompanionStore(context).autoSessions()
+        assertEquals(causes, read.map { it.endCause })
+        assertEquals(causes.indices.map { it % 2 == 0 }, read.map { it.failedStart })
+    }
+
+    private fun storeWithRawSessions(vararg entries: String): CompanionStore {
+        context.getSharedPreferences(CompanionStore.PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString("auto_sessions", entries.joinToString(",", "[", "]")).commit()
+        return CompanionStore(context)
+    }
+
+    @Test
+    fun anEntryStoredBeforeCausesExistedGetsItsCauseFromTheKnownReasonText() {
+        val read = storeWithRawSessions(
+            """{"sessionId":"killed","bufferFilePath":"/b/k","startedAtEpochMs":1,"endedAtEpochMs":2,"endReason":"process ended without a clean stop"}""",
+            """{"sessionId":"unreachable","bufferFilePath":"/b/u","startedAtEpochMs":3,"endedAtEpochMs":4,"endReason":"paired adapter not reachable","failedStart":true}""",
+            """{"sessionId":"idle","bufferFilePath":"/b/i","startedAtEpochMs":5,"endedAtEpochMs":6,"endReason":"vehicle idle, no data on any signal"}""",
+        ).autoSessions().associateBy { it.sessionId }
+
+        assertEquals(ObdAutoSessionEndCauseMessage.PROCESS_ENDED, read["killed"]?.endCause)
+        assertEquals(false, read["killed"]?.failedStart)
+        assertEquals(ObdAutoSessionEndCauseMessage.ADAPTER_UNREACHABLE, read["unreachable"]?.endCause)
+        assertEquals(true, read["unreachable"]?.failedStart)
+        assertEquals(ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, read["idle"]?.endCause)
+    }
+
+    @Test
+    fun anEndedEntryWithoutAMappableCauseIsUnknownAndARunningOneHasNone() {
+        val read = storeWithRawSessions(
+            """{"sessionId":"odd","bufferFilePath":"/b/o","startedAtEpochMs":1,"endedAtEpochMs":2,"endReason":"some older wording"}""",
+            """{"sessionId":"silent","bufferFilePath":"/b/s","startedAtEpochMs":3,"endedAtEpochMs":4}""",
+            """{"sessionId":"newer","bufferFilePath":"/b/n","startedAtEpochMs":5,"endedAtEpochMs":6,"endReason":"x","endCause":"SOMETHING_NEWER"}""",
+            """{"sessionId":"running","bufferFilePath":"/b/r","startedAtEpochMs":7}""",
+            """{"sessionId":"corrupt","bufferFilePath":"/b/c","startedAtEpochMs":8,"endCause":"USER_STOP"}""",
+        ).autoSessions().associateBy { it.sessionId }
+
+        assertEquals(listOf("odd", "silent", "newer", "running", "corrupt"), read.keys.toList())
+        assertEquals(ObdAutoSessionEndCauseMessage.UNKNOWN, read["odd"]?.endCause)
+        assertEquals(ObdAutoSessionEndCauseMessage.UNKNOWN, read["silent"]?.endCause)
+        assertEquals(ObdAutoSessionEndCauseMessage.UNKNOWN, read["newer"]?.endCause)
+        assertNull(read["running"]?.endCause)
+        assertNull(read["corrupt"]?.endCause)
+    }
+
+    @Test
+    fun aStoredCauseWinsOverTheReasonText() {
+        val read = storeWithRawSessions(
+            """{"sessionId":"s","bufferFilePath":"/b/s","startedAtEpochMs":1,"endedAtEpochMs":2,"endReason":"stopped by user","endCause":"VEHICLE_IDLE"}""",
+        ).autoSessions().single()
+
+        assertEquals(ObdAutoSessionEndCauseMessage.VEHICLE_IDLE, read.endCause)
     }
 
     @Test

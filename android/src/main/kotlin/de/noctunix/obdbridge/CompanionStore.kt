@@ -27,6 +27,7 @@ internal data class AutoSession(
     val startedAtEpochMs: Long,
     val endedAtEpochMs: Long? = null,
     val endReason: String? = null,
+    val endCause: ObdAutoSessionEndCauseMessage? = null,
     /** The recording never began, so there is no buffer to import. */
     val failedStart: Boolean = false,
 )
@@ -186,13 +187,19 @@ internal class CompanionStore(
     fun isAutoSession(sessionId: String?): Boolean = autoSessions().any { it.sessionId == sessionId }
 
     /** Marks [sessionId] ended; `false` when it is not an automatically started session. */
-    fun finishAutoSession(sessionId: String?, endedAtEpochMs: Long, reason: String, failedStart: Boolean = false): Boolean {
+    fun finishAutoSession(
+        sessionId: String?,
+        endedAtEpochMs: Long,
+        reason: String,
+        cause: ObdAutoSessionEndCauseMessage,
+        failedStart: Boolean = false,
+    ): Boolean {
         val sessions = autoSessions()
         if (sessions.none { it.sessionId == sessionId }) return false
         saveAutoSessions(
             sessions.map {
                 if (it.sessionId == sessionId && it.endedAtEpochMs == null) {
-                    it.copy(endedAtEpochMs = endedAtEpochMs, endReason = reason, failedStart = failedStart)
+                    it.copy(endedAtEpochMs = endedAtEpochMs, endReason = reason, endCause = cause, failedStart = failedStart)
                 } else {
                     it
                 }
@@ -202,12 +209,12 @@ internal class CompanionStore(
     }
 
     /** Closes every entry still open; used when no recording of this process can own one. */
-    fun finishOpenAutoSessions(endedAtEpochMs: Long, reason: String) {
+    fun finishOpenAutoSessions(endedAtEpochMs: Long, reason: String, cause: ObdAutoSessionEndCauseMessage) {
         val sessions = autoSessions()
         if (sessions.none { it.endedAtEpochMs == null }) return
         saveAutoSessions(
             sessions.map {
-                if (it.endedAtEpochMs == null) it.copy(endedAtEpochMs = endedAtEpochMs, endReason = reason, failedStart = true) else it
+                if (it.endedAtEpochMs == null) it.copy(endedAtEpochMs = endedAtEpochMs, endReason = reason, endCause = cause, failedStart = true) else it
             },
         )
     }
@@ -289,16 +296,59 @@ internal object CompanionJson {
         put("startedAtEpochMs", session.startedAtEpochMs)
         session.endedAtEpochMs?.let { put("endedAtEpochMs", it) }
         session.endReason?.let { put("endReason", it) }
+        session.endCause?.let { put("endCause", it.name) }
         if (session.failedStart) put("failedStart", true)
     }
 
-    fun decodeAutoSession(json: JSONObject) = AutoSession(
-        sessionId = json.getString("sessionId"),
-        bufferFilePath = json.getString("bufferFilePath"),
-        startedAtEpochMs = json.getLong("startedAtEpochMs"),
-        endedAtEpochMs = if (json.has("endedAtEpochMs")) json.getLong("endedAtEpochMs") else null,
-        endReason = json.optString("endReason").takeIf { json.has("endReason") },
-        failedStart = json.optBoolean("failedStart", false),
+    /** An ended entry without `endCause` was stored before causes existed: its cause is derived
+     * from the exact reason texts those versions wrote ([LEGACY_END_CAUSES]), else
+     * [ObdAutoSessionEndCauseMessage.UNKNOWN], as is a cause name this version does not know. */
+    fun decodeAutoSession(json: JSONObject): AutoSession {
+        val endedAtEpochMs = if (json.has("endedAtEpochMs")) json.getLong("endedAtEpochMs") else null
+        val endReason = json.optString("endReason").takeIf { json.has("endReason") }
+        val endCause = when {
+            endedAtEpochMs == null -> null
+            json.has("endCause") -> ObdAutoSessionEndCauseMessage.entries.firstOrNull { it.name == json.getString("endCause") }
+                ?: ObdAutoSessionEndCauseMessage.UNKNOWN
+            else -> LEGACY_END_CAUSES[endReason] ?: ObdAutoSessionEndCauseMessage.UNKNOWN
+        }
+        return AutoSession(
+            sessionId = json.getString("sessionId"),
+            bufferFilePath = json.getString("bufferFilePath"),
+            startedAtEpochMs = json.getLong("startedAtEpochMs"),
+            endedAtEpochMs = endedAtEpochMs,
+            endReason = endReason,
+            endCause = endCause,
+            failedStart = json.optBoolean("failedStart", false),
+        )
+    }
+
+    /** Every reason text an automatically started recording could end with before `endCause`
+     * was persisted. Frozen: new reasons are stored with their cause. */
+    private val LEGACY_END_CAUSES: Map<String, ObdAutoSessionEndCauseMessage> = mapOf(
+        "vehicle idle, no data on any signal" to ObdAutoSessionEndCauseMessage.VEHICLE_IDLE,
+        "vehicle unreachable, no reconnect within the idle limit" to ObdAutoSessionEndCauseMessage.VEHICLE_UNREACHABLE,
+        "stopped by user" to ObdAutoSessionEndCauseMessage.USER_STOP,
+        "maximum recording duration reached" to ObdAutoSessionEndCauseMessage.MAX_DURATION,
+        "buffer size limit reached" to ObdAutoSessionEndCauseMessage.BUFFER_LIMIT,
+        "buffer write failed" to ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED,
+        "could not open the buffer file" to ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED,
+        "could not write the buffer file header" to ObdAutoSessionEndCauseMessage.BUFFER_WRITE_FAILED,
+        "adapter initialization failed" to ObdAutoSessionEndCauseMessage.ADAPTER_INIT_FAILED,
+        "reconnect attempts exhausted" to ObdAutoSessionEndCauseMessage.CONNECTION_LOST,
+        "no adapter handle to reconnect to" to ObdAutoSessionEndCauseMessage.CONNECTION_LOST,
+        "service destroyed" to ObdAutoSessionEndCauseMessage.SERVICE_DESTROYED,
+        "service destroyed before the adapter connected" to ObdAutoSessionEndCauseMessage.SERVICE_DESTROYED,
+        "process ended without a clean stop" to ObdAutoSessionEndCauseMessage.PROCESS_ENDED,
+        "paired adapter not reachable" to ObdAutoSessionEndCauseMessage.ADAPTER_UNREACHABLE,
+        "no paired adapter" to ObdAutoSessionEndCauseMessage.ADAPTER_UNPAIRED,
+        "pairing removed" to ObdAutoSessionEndCauseMessage.ADAPTER_UNPAIRED,
+        "bluetooth off or permission missing" to ObdAutoSessionEndCauseMessage.BLUETOOTH_UNAVAILABLE,
+        "stopped before the adapter connected" to ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT,
+        "foreground service start not allowed" to ObdAutoSessionEndCauseMessage.FOREGROUND_START_REFUSED,
+        "foreground service start refused" to ObdAutoSessionEndCauseMessage.FOREGROUND_START_REFUSED,
+        "no usable connection to record over" to ObdAutoSessionEndCauseMessage.NO_CONNECTION,
+        "start did not complete" to ObdAutoSessionEndCauseMessage.START_INCOMPLETE,
     )
 
     fun encodeRequest(request: ObdStartRecordingRequest) = JSONObject().apply {

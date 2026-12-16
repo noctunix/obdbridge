@@ -202,6 +202,71 @@ enum ObdOneShotEnqueueResultMessage {
   noActiveRecording,
 }
 
+/// Why an automatically started recording ended, or why it never began.
+/// Causes marked "Start" only occur with [ObdAutoSessionMessage.failedStart]
+/// set, causes marked "Recording" only without it; the rest occur with
+/// either.
+enum ObdAutoSessionEndCauseMessage {
+  /// Recording: no signal returned data for the plan's idle limit; the car
+  /// is parked.
+  vehicleIdle,
+
+  /// Recording: the link dropped and no reconnect succeeded within the idle
+  /// limit.
+  vehicleUnreachable,
+
+  /// Recording: the notification's stop action or [NativeObdApi.stopRecording].
+  userStop,
+
+  /// Recording: [ObdLimitsMessage.maxRecordingMs] was reached.
+  maxDuration,
+
+  /// Recording: [ObdLimitsMessage.maxBufferBytes] was reached.
+  bufferLimit,
+
+  /// The buffer file could not be opened or written.
+  bufferWriteFailed,
+
+  /// Recording: the plan's `init` sequence failed.
+  adapterInitFailed,
+
+  /// Recording: the link dropped and the reconnect attempts were exhausted.
+  connectionLost,
+
+  /// The recording service was destroyed.
+  serviceDestroyed,
+
+  /// Recording: the process died without a clean stop; the buffer holds
+  /// everything flushed until then.
+  processEnded,
+
+  /// Start: the paired adapter did not answer within the connect attempts.
+  adapterUnreachable,
+
+  /// Start: there was no pairing, or it was removed while connecting.
+  adapterUnpaired,
+
+  /// Start: Bluetooth is off or the connect permission is missing.
+  bluetoothUnavailable,
+
+  /// Start: stopped (by the user or by [NativeObdApi.forgetAdapter]) while
+  /// the adapter was still connecting.
+  stoppedBeforeConnect,
+
+  /// Start: the platform refused to start the foreground service.
+  foregroundStartRefused,
+
+  /// Start: the connection was not usable for recording.
+  noConnection,
+
+  /// Start: the process ended before the start got far enough to record.
+  startIncomplete,
+
+  /// Not recorded: stored by an older version under a reason text this one
+  /// does not map, or by a newer version with a cause this one lacks.
+  unknown,
+}
+
 /// Native platform capability report for the OBD transport.
 /// Reported, never assumed — the UI and any later recording orchestration
 /// branch on this instead of `Platform.isIOS`.
@@ -1453,6 +1518,8 @@ class ObdAutoSessionMessage {
     required this.startedAtEpochMs,
     this.endedAtEpochMs,
     this.endReason,
+    this.endCause,
+    this.failedStart = false,
   });
 
   String sessionId;
@@ -1464,8 +1531,14 @@ class ObdAutoSessionMessage {
   /// `null` while the recording may still be running.
   int? endedAtEpochMs;
 
-  /// Why it ended, or why it never began (e.g. the adapter was unreachable).
+  /// Diagnostic text for [endCause], not meant to be matched on.
   String? endReason;
+
+  /// Set exactly when [endedAtEpochMs] is.
+  ObdAutoSessionEndCauseMessage? endCause;
+
+  /// The recording never began, so there is nothing to import.
+  bool failedStart;
 
   List<Object?> _toList() {
     return <Object?>[
@@ -1474,6 +1547,8 @@ class ObdAutoSessionMessage {
       startedAtEpochMs,
       endedAtEpochMs,
       endReason,
+      endCause,
+      failedStart,
     ];
   }
 
@@ -1489,6 +1564,8 @@ class ObdAutoSessionMessage {
       startedAtEpochMs: result[2]! as int,
       endedAtEpochMs: result[3] as int?,
       endReason: result[4] as String?,
+      endCause: result[5] as ObdAutoSessionEndCauseMessage?,
+      failedStart: result[6]! as bool,
     );
   }
 
@@ -1505,7 +1582,9 @@ class ObdAutoSessionMessage {
         _deepEquals(bufferFilePath, other.bufferFilePath) &&
         _deepEquals(startedAtEpochMs, other.startedAtEpochMs) &&
         _deepEquals(endedAtEpochMs, other.endedAtEpochMs) &&
-        _deepEquals(endReason, other.endReason);
+        _deepEquals(endReason, other.endReason) &&
+        _deepEquals(endCause, other.endCause) &&
+        _deepEquals(failedStart, other.failedStart);
   }
 
   @override
@@ -1544,53 +1623,56 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is ObdOneShotEnqueueResultMessage) {
       buffer.putUint8(136);
       writeValue(buffer, value.index);
-    } else if (value is ObdCapabilitiesMessage) {
+    } else if (value is ObdAutoSessionEndCauseMessage) {
       buffer.putUint8(137);
-      writeValue(buffer, value.encode());
-    } else if (value is ObdAdapterMessage) {
+      writeValue(buffer, value.index);
+    } else if (value is ObdCapabilitiesMessage) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is ObdLinkStateMessage) {
+    } else if (value is ObdAdapterMessage) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is ObdModuleMessage) {
+    } else if (value is ObdLinkStateMessage) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is ObdStepMessage) {
+    } else if (value is ObdModuleMessage) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is ObdLimitsMessage) {
+    } else if (value is ObdStepMessage) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is ObdPlanMessage) {
+    } else if (value is ObdLimitsMessage) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is ObdSignalExchangeMessage) {
+    } else if (value is ObdPlanMessage) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is ObdLiveStateMessage) {
+    } else if (value is ObdSignalExchangeMessage) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingNotificationMessage) {
+    } else if (value is ObdLiveStateMessage) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is ObdBridgeConfigMessage) {
+    } else if (value is ObdRecordingNotificationMessage) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingOptionsMessage) {
+    } else if (value is ObdBridgeConfigMessage) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is ObdStartRecordingRequest) {
+    } else if (value is ObdRecordingOptionsMessage) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingStateMessage) {
+    } else if (value is ObdStartRecordingRequest) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is ObdCompanionStatusMessage) {
+    } else if (value is ObdRecordingStateMessage) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is ObdAutoSessionMessage) {
+    } else if (value is ObdCompanionStatusMessage) {
       buffer.putUint8(152);
+      writeValue(buffer, value.encode());
+    } else if (value is ObdAutoSessionMessage) {
+      buffer.putUint8(153);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1633,36 +1715,41 @@ class _PigeonCodec extends StandardMessageCodec {
             ? null
             : ObdOneShotEnqueueResultMessage.values[value];
       case 137:
-        return ObdCapabilitiesMessage.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null
+            ? null
+            : ObdAutoSessionEndCauseMessage.values[value];
       case 138:
-        return ObdAdapterMessage.decode(readValue(buffer)!);
+        return ObdCapabilitiesMessage.decode(readValue(buffer)!);
       case 139:
-        return ObdLinkStateMessage.decode(readValue(buffer)!);
+        return ObdAdapterMessage.decode(readValue(buffer)!);
       case 140:
-        return ObdModuleMessage.decode(readValue(buffer)!);
+        return ObdLinkStateMessage.decode(readValue(buffer)!);
       case 141:
-        return ObdStepMessage.decode(readValue(buffer)!);
+        return ObdModuleMessage.decode(readValue(buffer)!);
       case 142:
-        return ObdLimitsMessage.decode(readValue(buffer)!);
+        return ObdStepMessage.decode(readValue(buffer)!);
       case 143:
-        return ObdPlanMessage.decode(readValue(buffer)!);
+        return ObdLimitsMessage.decode(readValue(buffer)!);
       case 144:
-        return ObdSignalExchangeMessage.decode(readValue(buffer)!);
+        return ObdPlanMessage.decode(readValue(buffer)!);
       case 145:
-        return ObdLiveStateMessage.decode(readValue(buffer)!);
+        return ObdSignalExchangeMessage.decode(readValue(buffer)!);
       case 146:
-        return ObdRecordingNotificationMessage.decode(readValue(buffer)!);
+        return ObdLiveStateMessage.decode(readValue(buffer)!);
       case 147:
-        return ObdBridgeConfigMessage.decode(readValue(buffer)!);
+        return ObdRecordingNotificationMessage.decode(readValue(buffer)!);
       case 148:
-        return ObdRecordingOptionsMessage.decode(readValue(buffer)!);
+        return ObdBridgeConfigMessage.decode(readValue(buffer)!);
       case 149:
-        return ObdStartRecordingRequest.decode(readValue(buffer)!);
+        return ObdRecordingOptionsMessage.decode(readValue(buffer)!);
       case 150:
-        return ObdRecordingStateMessage.decode(readValue(buffer)!);
+        return ObdStartRecordingRequest.decode(readValue(buffer)!);
       case 151:
-        return ObdCompanionStatusMessage.decode(readValue(buffer)!);
+        return ObdRecordingStateMessage.decode(readValue(buffer)!);
       case 152:
+        return ObdCompanionStatusMessage.decode(readValue(buffer)!);
+      case 153:
         return ObdAutoSessionMessage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);

@@ -15,18 +15,10 @@ object ObdBridgePresence {
     var listener: ObdPresenceListener? = null
 }
 
-/** Why an automatically started recording ended, as far as it matters for pausing further
- * automatic starts. */
-internal enum class AutoEndCause {
-    /** The vehicle went quiet: the car is parked. */
-    IDLE_STOP,
-    USER_STOP,
-    /** Transport errors, exhausted reconnects, buffer or duration limits, service teardown. */
-    OTHER,
-    ;
-
-    val suppressesNextStart: Boolean get() = this != OTHER
-}
+/** Only an idle vehicle or the user's stop means the car is parked; every other end leaves
+ * further automatic starts unpaused. */
+internal val ObdAutoSessionEndCauseMessage.suppressesNextStart: Boolean
+    get() = this == ObdAutoSessionEndCauseMessage.VEHICLE_IDLE || this == ObdAutoSessionEndCauseMessage.USER_STOP
 
 /** Drops an event that repeats the last processed state within [windowMs]: from API 33 the
  * platform can report one event through more than one callback generation. */

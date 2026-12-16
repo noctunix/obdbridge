@@ -199,13 +199,13 @@ internal constructor(
         appContext?.let { context ->
             CxRecordingRestartMarker.resolveAbandoned(context, config.sharedPreferencesName)?.let { interrupted ->
                 lastRecordingState = interrupted
-                companionStore?.finishAutoSession(interrupted.sessionId, System.currentTimeMillis(), REASON_PROCESS_ENDED)
+                companionStore?.finishAutoSession(interrupted.sessionId, System.currentTimeMillis(), REASON_PROCESS_ENDED, ObdAutoSessionEndCauseMessage.PROCESS_ENDED)
             }
         }
         // An entry still open in a fresh process belongs to a start that never got as far as
         // writing the restart marker.
         if (recordingOwner == null && pendingRecordingRequest == null) {
-            companionStore?.finishOpenAutoSessions(System.currentTimeMillis(), REASON_START_INCOMPLETE)
+            companionStore?.finishOpenAutoSessions(System.currentTimeMillis(), REASON_START_INCOMPLETE, ObdAutoSessionEndCauseMessage.START_INCOMPLETE)
         }
     }
 
@@ -607,7 +607,7 @@ internal constructor(
 
     override fun pendingAutoSessions(): List<ObdAutoSessionMessage> =
         companionStore?.autoSessions().orEmpty().map {
-            ObdAutoSessionMessage(it.sessionId, it.bufferFilePath, it.startedAtEpochMs, it.endedAtEpochMs, it.endReason)
+            ObdAutoSessionMessage(it.sessionId, it.bufferFilePath, it.startedAtEpochMs, it.endedAtEpochMs, it.endReason, it.endCause, it.failedStart)
         }
 
     override fun acknowledgeAutoSession(sessionId: String) {
@@ -649,7 +649,7 @@ internal constructor(
         val pending = peekPendingRecordingRequest() ?: return
         if (companionStore?.isAutoSession(pending.sessionId) != true) return
         consumePendingRecordingRequest()
-        onAutoStartFailed(pending.sessionId, REASON_STOPPED_BEFORE_CONNECT)
+        onAutoStartFailed(pending.sessionId, REASON_STOPPED_BEFORE_CONNECT, ObdAutoSessionEndCauseMessage.STOPPED_BEFORE_CONNECT)
         if (byUser) suppressNextAutoStart()
     }
 
@@ -681,15 +681,15 @@ internal constructor(
      * released ([linkReleased]), further automatic starts pause (see
      * [CompanionPresencePolicy.isSuppressed]). A link that was kept is somebody else's and the
      * adapter is not advertising anyway, so nothing needs pausing. */
-    internal fun onRecordingEnded(sessionId: String?, reason: String, cause: AutoEndCause, linkReleased: Boolean) {
+    internal fun onRecordingEnded(sessionId: String?, reason: String, cause: ObdAutoSessionEndCauseMessage, linkReleased: Boolean) {
         val store = companionStore ?: return
-        if (!store.finishAutoSession(sessionId, System.currentTimeMillis(), reason)) return
+        if (!store.finishAutoSession(sessionId, System.currentTimeMillis(), reason, cause)) return
         if (linkReleased && cause.suppressesNextStart) suppressNextAutoStart()
     }
 
     /** A presence start that never became a recording; does not pause further automatic starts. */
-    internal fun onAutoStartFailed(sessionId: String, reason: String) {
-        companionStore?.finishAutoSession(sessionId, System.currentTimeMillis(), reason, failedStart = true)
+    internal fun onAutoStartFailed(sessionId: String, reason: String, cause: ObdAutoSessionEndCauseMessage) {
+        companionStore?.finishAutoSession(sessionId, System.currentTimeMillis(), reason, cause, failedStart = true)
     }
 
     /** Starts [CxRecordingService] from the stored template without a connection yet: the
@@ -711,11 +711,11 @@ internal constructor(
         } catch (e: IllegalStateException) {
             // `ForegroundServiceStartNotAllowedException` is an `IllegalStateException`.
             synchronized(recordingStartLock) { pendingRecordingRequest = null }
-            onAutoStartFailed(request.sessionId, "foreground service start not allowed")
+            onAutoStartFailed(request.sessionId, "foreground service start not allowed", ObdAutoSessionEndCauseMessage.FOREGROUND_START_REFUSED)
             return false
         } catch (e: SecurityException) {
             synchronized(recordingStartLock) { pendingRecordingRequest = null }
-            onAutoStartFailed(request.sessionId, "foreground service start not allowed")
+            onAutoStartFailed(request.sessionId, "foreground service start not allowed", ObdAutoSessionEndCauseMessage.FOREGROUND_START_REFUSED)
             return false
         }
         return true

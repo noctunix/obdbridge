@@ -592,6 +592,71 @@ class ObdCompanionStatusMessage {
   bool connectGranted;
 }
 
+/// Why an automatically started recording ended, or why it never began.
+/// Causes marked "Start" only occur with [ObdAutoSessionMessage.failedStart]
+/// set, causes marked "Recording" only without it; the rest occur with
+/// either.
+enum ObdAutoSessionEndCauseMessage {
+  /// Recording: no signal returned data for the plan's idle limit; the car
+  /// is parked.
+  vehicleIdle,
+
+  /// Recording: the link dropped and no reconnect succeeded within the idle
+  /// limit.
+  vehicleUnreachable,
+
+  /// Recording: the notification's stop action or [NativeObdApi.stopRecording].
+  userStop,
+
+  /// Recording: [ObdLimitsMessage.maxRecordingMs] was reached.
+  maxDuration,
+
+  /// Recording: [ObdLimitsMessage.maxBufferBytes] was reached.
+  bufferLimit,
+
+  /// The buffer file could not be opened or written.
+  bufferWriteFailed,
+
+  /// Recording: the plan's `init` sequence failed.
+  adapterInitFailed,
+
+  /// Recording: the link dropped and the reconnect attempts were exhausted.
+  connectionLost,
+
+  /// The recording service was destroyed.
+  serviceDestroyed,
+
+  /// Recording: the process died without a clean stop; the buffer holds
+  /// everything flushed until then.
+  processEnded,
+
+  /// Start: the paired adapter did not answer within the connect attempts.
+  adapterUnreachable,
+
+  /// Start: there was no pairing, or it was removed while connecting.
+  adapterUnpaired,
+
+  /// Start: Bluetooth is off or the connect permission is missing.
+  bluetoothUnavailable,
+
+  /// Start: stopped (by the user or by [NativeObdApi.forgetAdapter]) while
+  /// the adapter was still connecting.
+  stoppedBeforeConnect,
+
+  /// Start: the platform refused to start the foreground service.
+  foregroundStartRefused,
+
+  /// Start: the connection was not usable for recording.
+  noConnection,
+
+  /// Start: the process ended before the start got far enough to record.
+  startIncomplete,
+
+  /// Not recorded: stored by an older version under a reason text this one
+  /// does not map, or by a newer version with a cause this one lacks.
+  unknown,
+}
+
 /// One recording native started on its own (see
 /// [NativeObdApi.setAutoRecording]), kept until the host acknowledges it so
 /// the host can import the buffer even though no Dart code ran at the time.
@@ -602,6 +667,8 @@ class ObdAutoSessionMessage {
     required this.startedAtEpochMs,
     this.endedAtEpochMs,
     this.endReason,
+    this.endCause,
+    this.failedStart = false,
   });
 
   String sessionId;
@@ -611,8 +678,14 @@ class ObdAutoSessionMessage {
   /// `null` while the recording may still be running.
   int? endedAtEpochMs;
 
-  /// Why it ended, or why it never began (e.g. the adapter was unreachable).
+  /// Diagnostic text for [endCause], not meant to be matched on.
   String? endReason;
+
+  /// Set exactly when [endedAtEpochMs] is.
+  ObdAutoSessionEndCauseMessage? endCause;
+
+  /// The recording never began, so there is nothing to import.
+  bool failedStart;
 }
 
 /// Host API implemented in Kotlin (Android). Every method is total: it

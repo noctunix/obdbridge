@@ -9,6 +9,7 @@ export 'src/obdbridge.dart';
 export 'src/obdbridge_api.g.dart'
     show
         ObdAdapterMessage,
+        ObdAutoSessionEndCauseMessage,
         ObdAutoSessionMessage,
         ObdBackgroundRecordingCapabilityMessage,
         ObdBridgeConfigMessage,
@@ -38,4 +39,4 @@ export 'src/obdbridge_api.g.dart'
 /// Current obdbridge package version.
 ///
 /// Kept in sync with the `version:` field in `pubspec.yaml`.
-const String obdbridgeVersion = '0.8.0';
+const String obdbridgeVersion = '0.9.0';

@@ -1,3 +1,16 @@
+## 0.9.0
+
+- `ObdAutoSessionMessage.endCause` (`ObdAutoSessionEndCauseMessage`, `null`
+  while running) and `failedStart`: why an automatically started recording
+  ended, or why its start failed, as a value instead of only the diagnostic
+  `endReason` text, which stays. A process kill is `processEnded`, a start
+  the process did not finish `startIncomplete`; `failedStart` marks every
+  entry without a buffer to import. The cause is persisted with the entry.
+  Entries stored by earlier versions get theirs from the exact reason texts
+  0.8.0 wrote, else `unknown`, as does a cause name this version
+  does not know. The Pigeon contract grew by an enum and two fields (the
+  channel codec ids of later types shifted), hence the minor bump.
+
 ## 0.8.0
 
 - `ObdStepMessage.runOnce` (default `false`): a plan step that runs exactly
