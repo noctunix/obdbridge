@@ -270,8 +270,8 @@ caller can pace further enqueueing. Every accepted step gets exactly one
 result either way: an executed result written to the recording's buffer
 like any other exchange (with an added `oneShot: true` field) and also
 delivered through `ObdEventsApi.onOneShotResult`, or, if it is still
-queued when the recording stops for any reason, transport status
-`cancelled` with no raw data — never silence. This holds for follow-ups
+queued or in flight when the recording stops for any reason, transport
+status `cancelled` with no raw data — never silence. This holds for follow-ups
 (below) that arrive inside an `enqueueOneShot` batch too; follow-ups of a
 recurring plan step are not host-enqueued, so it does not cover them.
 `ObdEventsApi.onOneShotResult` is display-only, like every other event
@@ -340,6 +340,50 @@ follow-up; `ObdBridge` throws `ArgumentError` otherwise, and native refuses
 the same plans. A reply is only recognised as positive from raw ISO-TP frames
 prefixed with the step's `responseHeader`, so the adapter must run with
 headers on (`ATH1`).
+
+## Steps that run once per recording
+
+A read that only needs to happen at the start of a drive, such as every ECU's
+fault memory (`1902FF`), is an `ObdStepMessage` with `runOnce: true`. It is
+not a recurring entry (`intervalMs` is ignored): once polling starts, native
+queues it as a priority one-shot, behind the priority one-shots already
+waiting and ahead of ordinary ones, in plan order among the run-once steps.
+That also holds for a recording the foreground service starts on its own.
+Because the queue is served after a recurring read whenever one is due, it
+runs within the first few reads rather than literally first.
+
+```dart
+ObdStepMessage(signalId: 'dtcEngine', moduleId: 'ecu1', command: '1902FF', responseHeader: '7E8', intervalMs: 0, runOnce: true),
+```
+
+The result is buffered with the step's own `signalId` and `oneShot: true`,
+delivered through `ObdEventsApi.onOneShotResult`, and shown by the live view
+like a planned step. A run-once step can also be the probe of `followUpOf`
+steps.
+
+- Once per recording, not once per connection. An answer, a timeout, an
+  overflow or a guard rejection counts as having run, and the step is not run
+  again when the recording reconnects after a dropped link.
+- A link-level outcome does not count: the module setup failed, the write
+  failed, the link was lost, or the poller stopped while the step waited or
+  was in flight (reported `cancelled`, so a step is never dropped silently).
+  The step is then queued again after the next successful read or a resync on
+  the same poller, and on the next connection of the recording, at most three
+  attempts in total. Every attempt is reported, so the host can see
+  `cancelled` or a failure followed by a real result for one `signalId`.
+- The follow-ups of a run-once probe are tracked the same way: if the link
+  drops after the probe answered positively but before they were read, they
+  are queued again on the next connection, the probe is not read again.
+- With a full queue, run-once steps that do not fit are reported `cancelled`.
+- Run-once steps take no part in quiet-module backoff or idle-vehicle
+  detection.
+- Like plan follow-ups they surface with `oneShot: true`, so their `signalId`s
+  must not overlap with ids the host enqueues ad hoc.
+
+A follow-up cannot also be `runOnce`, and an `enqueueOneShot` batch cannot
+contain `runOnce` steps (every step of a batch already runs once);
+`ObdBridge` throws `ArgumentError` for both, and native refuses the same
+plans.
 
 ## Third-party licences
 

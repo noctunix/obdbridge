@@ -1,3 +1,26 @@
+## 0.8.0
+
+- `ObdStepMessage.runOnce` (default `false`): a plan step that runs exactly
+  once per recording instead of recurring, e.g. every ECU's fault memory
+  (`1902FF`) at the start of a drive. Native queues it as a priority
+  one-shot when the poller starts (it runs after the first due recurring
+  read), also in a recording the service started without a Flutter engine;
+  its result is buffered and reported like any one-shot result. A reconnect
+  within the same recording does not run it again once it counts as run (an
+  answer, a timeout, an overflow, a guard rejection). A link-level outcome
+  (module setup failed, write failed, link lost, poller stopped) does not
+  count: the step is queued again after the next successful read, a resync
+  or the next connection, at most three attempts per recording, and the
+  follow-ups of a run-once probe survive a link loss the same way. Run-once
+  steps take no part in quiet-module backoff or idle-vehicle detection.
+  `ObdBridge` and native reject a `runOnce` follow-up and a `runOnce` step
+  in an `enqueueOneShot` batch. Run-once results surface through
+  `onOneShotResult` with `oneShot: true`, so their `signalId`s must not
+  overlap with ids the host enqueues ad hoc.
+- A one-shot that is in flight when the recording stops is now reported
+  `cancelled` too, instead of getting no result.
+- The Pigeon contract grew by `runOnce`, hence the minor bump.
+
 ## 0.7.0
 
 - `ObdStepMessage.followUpOf` (default `null`): the `signalId` of another step
