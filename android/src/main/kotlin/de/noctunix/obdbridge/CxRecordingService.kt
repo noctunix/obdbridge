@@ -64,7 +64,16 @@ class CxRecordingService : Service() {
         private set
 
     private var writer: CxBufferWriter? = null
+
+    /** Set while [endRecordingInternal] runs: stopping the poller reports its queued and in-flight
+     * one-shots as cancelled through [onExchange], which must not end the recording a second
+     * time. */
+    private var ending = false
     private var poller: CxPoller? = null
+
+    /** Shared by every poller this recording starts, so a reconnect does not repeat run-once
+     * steps; emptied when a recording begins. */
+    internal val runOnceLedger = CxRunOnceLedger()
     private var request: ObdStartRecordingRequest? = null
     private var adapterHandle: String? = null
     private var reconnectAttempts = 0
@@ -312,7 +321,7 @@ class CxRecordingService : Service() {
         }
     }
 
-    private fun beginRecording(obd: ObdApi, startRequest: ObdStartRecordingRequest): Boolean {
+    internal fun beginRecording(obd: ObdApi, startRequest: ObdStartRecordingRequest): Boolean {
         val plan = startRequest.plan
         val commandSession = obd.prepareConnectionForRecording(plan.limits.maxResponseBytes.toInt())
         val timebase = obd.currentTimebase()
@@ -344,6 +353,7 @@ class CxRecordingService : Service() {
         }
 
         request = startRequest
+        runOnceLedger.clear()
         writer = bufferWriter
         sessionId = startRequest.sessionId
         adapterHandle = obd.currentAdapterHandle()
@@ -382,7 +392,7 @@ class CxRecordingService : Service() {
         return true
     }
 
-    private fun startPolling(
+    internal fun startPolling(
         obd: ObdApi,
         startRequest: ObdStartRecordingRequest,
         commandSession: CxCommandSession,
@@ -412,6 +422,7 @@ class CxRecordingService : Service() {
             idleVehicleStopAfterMs = plan.limits.idleVehicleStopAfterMs,
             quietModuleBackoffMs = plan.limits.quietModuleBackoffMs,
             timingDefaults = CxPoller.timingAfterInit(plan.init),
+            runOnceLedger = runOnceLedger,
             onConsecutiveFailuresExceeded = { stopped -> onConsecutiveFailuresExceeded(obd, stopped) },
             onIdleVehicleDetected = {
                 endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", cause = AutoEndCause.IDLE_STOP)
@@ -663,7 +674,8 @@ class CxRecordingService : Service() {
         writeFailed: Boolean = false,
         cause: AutoEndCause = AutoEndCause.OTHER,
     ) {
-        if (sessionId == null) return
+        if (sessionId == null || ending) return
+        ending = true
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         val endedPoller = poller
@@ -677,6 +689,7 @@ class CxRecordingService : Service() {
         phase = endPhase
         writeError = if (writeFailed) reason else null
         sessionId = null
+        ending = false
         val obd = ObdApi.getInstance(applicationContext)
         CxRecordingRestartMarker.clear(applicationContext, obd.currentConfig().sharedPreferencesName)
         val finalState = currentState()

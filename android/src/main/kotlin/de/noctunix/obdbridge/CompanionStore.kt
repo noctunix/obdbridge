@@ -387,6 +387,7 @@ internal object CompanionJson {
         put("intervalMs", step.intervalMs)
         if (step.priority) put("priority", true)
         step.followUpOf?.let { put("followUpOf", it) }
+        if (step.runOnce) put("runOnce", true)
     }
 
     private fun decodeStep(json: JSONObject) = ObdStepMessage(
@@ -397,6 +398,7 @@ internal object CompanionJson {
         intervalMs = json.getLong("intervalMs"),
         priority = json.optBoolean("priority", false),
         followUpOf = if (json.has("followUpOf")) json.getString("followUpOf") else null,
+        runOnce = json.optBoolean("runOnce", false),
     )
 
     private fun encodeLimits(limits: ObdLimitsMessage) = JSONObject().apply {

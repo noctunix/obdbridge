@@ -9,8 +9,8 @@ import org.junit.Test
 
 class FollowUpsTest {
 
-    private fun step(signalId: String, command: String = "2218A0", followUpOf: String? = null, responseHeader: String = "775") =
-        ObdStepMessage(signalId, "m1", command, responseHeader, 1000L, false, followUpOf)
+    private fun step(signalId: String, command: String = "2218A0", followUpOf: String? = null, responseHeader: String = "775", runOnce: Boolean = false) =
+        ObdStepMessage(signalId, "m1", command, responseHeader, 1000L, false, followUpOf, runOnce)
 
     @Test
     fun followUpsOfOrdinaryStepsAreValid() {
@@ -43,6 +43,35 @@ class FollowUpsTest {
 
         assertNotNull(problem)
         assertTrue(problem!!.contains("follow-up of follow-up"))
+    }
+
+    @Test
+    fun aRunOnceStepIsValidAlsoAsAProbe() {
+        val steps = listOf(step("dtc", command = "1902FF", runOnce = true), step("a", followUpOf = "dtc"))
+
+        assertNull(followUpProblem(steps))
+    }
+
+    @Test
+    fun aFollowUpThatIsAlsoRunOnceIsRejected() {
+        val problem = followUpProblem(listOf(step("probe"), step("a", followUpOf = "probe", runOnce = true)))
+
+        assertNotNull(problem)
+        assertTrue(problem!!.contains("run-once"))
+    }
+
+    @Test
+    fun aRunOnceStepInAOneShotBatchIsRejected() {
+        val problem = oneShotBatchProblem(listOf(step("probe"), step("dtc", command = "1902FF", runOnce = true)))
+
+        assertNotNull(problem)
+        assertTrue(problem!!.contains("dtc"))
+    }
+
+    @Test
+    fun aOneShotBatchWithoutRunOnceStepsIsCheckedForItsFollowUpsOnly() {
+        assertNull(oneShotBatchProblem(listOf(step("probe"), step("a", followUpOf = "probe"))))
+        assertNotNull(oneShotBatchProblem(listOf(step("probe"), step("a", followUpOf = "missing"))))
     }
 
     @Test

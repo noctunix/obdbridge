@@ -27,8 +27,9 @@ internal fun samplePlan() = ObdPlanMessage(
         ObdModuleMessage("m2", 7, listOf("ATSP7"), readDeadlineMs = null, exemptFromQuietBackoff = false),
     ),
     steps = listOf(
-        ObdStepMessage("soc", "m1", "220101", "7EC", 1000, false),
-        ObdStepMessage("socDetail", "m1", "220102", "7EC", 0, true, followUpOf = "soc"),
+        ObdStepMessage("soc", "m1", "220101", "7EC", 1000, false, runOnce = false),
+        ObdStepMessage("socDetail", "m1", "220102", "7EC", 0, true, followUpOf = "soc", runOnce = false),
+        ObdStepMessage("dtcMemory", "m1", "1902FF", "7EC", 0, false, runOnce = true),
     ),
     limits = sampleLimits(),
 )

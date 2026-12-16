@@ -127,7 +127,7 @@ private fun step(signalId: String, moduleId: String, command: String, responseHe
         command = command,
         responseHeader = responseHeader,
         intervalMs = intervalMs,
-        priority = false,
+        priority = false, runOnce = false,
     )
 
 /** [maxReadsPerSecond] defaults high enough that `1000 / maxReadsPerSecond` (integer division)
@@ -213,6 +213,15 @@ class ObdApiTest {
         ),
     )
 
+    private fun planWithRunOnceFollowUp() = testPlan().copy(
+        steps = listOf(
+            step("probe", "m1", "2218A0", "775"),
+            step("a", "m1", "2218A1", "775").copy(followUpOf = "probe", runOnce = true),
+        ),
+    )
+
+    private fun runOnceStep() = step("dtc", "m1", "1902FF", "775").copy(runOnce = true)
+
     @Test
     fun startLiveRejectsAPlanWhoseFollowUpNamesNoStep() {
         val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
@@ -247,6 +256,42 @@ class ObdApiTest {
     fun setAutoRecordingRejectsAPlanWhoseFollowUpNamesNoStep() {
         ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
             .setAutoRecording(sampleRequest().copy(plan = planWithBadFollowUp()))
+    }
+
+    @Test
+    fun startLiveRejectsARunOnceFollowUp() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<Boolean>? = null
+
+        api.startLive(planWithRunOnceFollowUp()) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun startRecordingRejectsARunOnceFollowUp() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<Boolean>? = null
+
+        api.startRecording(sampleRequest().copy(plan = planWithRunOnceFollowUp())) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun enqueueOneShotRejectsARunOnceStep() {
+        val api = ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+        var result: Result<ObdOneShotEnqueueResultMessage>? = null
+
+        api.enqueueOneShot(emptyList(), listOf(runOnceStep())) { result = it }
+
+        assertTrue(result!!.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun setAutoRecordingRejectsARunOnceFollowUp() {
+        ObdApi(CxBleClient(ScriptedCxBleIo()), NoopCxCommandClock())
+            .setAutoRecording(sampleRequest().copy(plan = planWithRunOnceFollowUp()))
     }
 
     @Test

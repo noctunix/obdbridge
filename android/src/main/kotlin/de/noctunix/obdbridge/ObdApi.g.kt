@@ -610,7 +610,30 @@ data class ObdStepMessage (
    * [intervalMs] is ignored. For an ECU that answers only briefly after a
    * probe. It must name a step that is not itself a follow-up.
    */
-  val followUpOf: String? = null
+  val followUpOf: String? = null,
+  /**
+   * Whether this step runs exactly once per recording (or live session)
+   * instead of recurring. When polling starts it is queued as a priority
+   * one-shot: behind the priority one-shots already waiting, ahead of every
+   * other one, in plan order among the run-once steps. It runs after the
+   * first due recurring read, not before it. [intervalMs] is ignored.
+   *
+   * An answer, a timeout, an overflow or a guard rejection counts as having
+   * run: the step is not repeated, also not when the recording reconnects
+   * after a dropped link. A link-level outcome (module setup failed, write
+   * failed, link lost, or the poller stopped while the step waited or was in
+   * flight) does not count; it is reported `cancelled` or with its failure,
+   * and the step is queued again after the next successful read or a resync,
+   * and on the next connection of the recording, at most three attempts in
+   * total. The follow-ups of a run-once step are handled the same way.
+   *
+   * Its result surfaces like a one-shot result, through
+   * [ObdEventsApi.onOneShotResult] with `oneShot: true`. Run-once steps take
+   * no part in quiet-module backoff or idle-vehicle detection. Invalid
+   * together with [followUpOf], and in an `enqueueOneShot` batch, where every
+   * step already runs once.
+   */
+  val runOnce: Boolean
 )
  {
   companion object {
@@ -622,7 +645,8 @@ data class ObdStepMessage (
       val intervalMs = pigeonVar_list[4] as Long
       val priority = pigeonVar_list[5] as Boolean
       val followUpOf = pigeonVar_list[6] as String?
-      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs, priority, followUpOf)
+      val runOnce = pigeonVar_list[7] as Boolean
+      return ObdStepMessage(signalId, moduleId, command, responseHeader, intervalMs, priority, followUpOf, runOnce)
     }
   }
   fun toList(): List<Any?> {
@@ -634,6 +658,7 @@ data class ObdStepMessage (
       intervalMs,
       priority,
       followUpOf,
+      runOnce,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -644,7 +669,7 @@ data class ObdStepMessage (
       return true
     }
     val other = other as ObdStepMessage
-    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs) && ObdApiPigeonUtils.deepEquals(this.priority, other.priority) && ObdApiPigeonUtils.deepEquals(this.followUpOf, other.followUpOf)
+    return ObdApiPigeonUtils.deepEquals(this.signalId, other.signalId) && ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.command, other.command) && ObdApiPigeonUtils.deepEquals(this.responseHeader, other.responseHeader) && ObdApiPigeonUtils.deepEquals(this.intervalMs, other.intervalMs) && ObdApiPigeonUtils.deepEquals(this.priority, other.priority) && ObdApiPigeonUtils.deepEquals(this.followUpOf, other.followUpOf) && ObdApiPigeonUtils.deepEquals(this.runOnce, other.runOnce)
   }
 
   override fun hashCode(): Int {
@@ -656,6 +681,7 @@ data class ObdStepMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.intervalMs)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.priority)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.followUpOf)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.runOnce)
     return result
   }
 }

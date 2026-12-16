@@ -51,6 +51,25 @@ private class HeldTransport(private val responseFor: (String) -> String?, privat
     }
 }
 
+/** Like [ScriptedTransport], but writes of the commands in [unwritable] fail the way a dead link
+ * does, [responseFor] can be swapped mid-test, and [afterWrite] runs once a command was
+ * written and answered. */
+private class FlakyTransport(var responseFor: (String) -> String?) : CxCommandTransport {
+    lateinit var session: CxCommandSession
+    val writes = mutableListOf<String>()
+    val unwritable = mutableSetOf<String>()
+    var afterWrite: (String) -> Unit = {}
+
+    override fun write(bytes: ByteArray): Boolean {
+        val command = String(bytes, Charsets.US_ASCII).removeSuffix("\r")
+        writes.add(command)
+        if (command in unwritable) return false
+        responseFor(command)?.let { session.onNotification("$it\r>".toByteArray()) }
+        afterWrite(command)
+        return true
+    }
+}
+
 /** Answers every vehicle read only [readDurationMs] of [clock] time after it was written (module
  * setup at once), so each read occupies the bus for a while the way a real one does. */
 private class DelayedTransport(private val clock: FakeClock, private val readDurationMs: Long) : CxCommandTransport {
@@ -121,10 +140,10 @@ private fun drive(clock: FakeClock, maxSteps: Int = 50, until: () -> Boolean = {
 
 private val moduleA = ObdModuleMessage(moduleId = "m1", protocol = 6L, setup = listOf("ATSP6"), exemptFromQuietBackoff = false)
 private val moduleB = ObdModuleMessage(moduleId = "m2", protocol = 6L, setup = listOf("ATSP6", "ATSH720"), exemptFromQuietBackoff = false)
-private val stepA = ObdStepMessage(signalId = "sigA", moduleId = "m1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
-private val stepB = ObdStepMessage(signalId = "sigB", moduleId = "m1", command = "222AF7", responseHeader = "77A", intervalMs = 1000L, priority = false)
-private val oneShotStepA = ObdStepMessage(signalId = "oneShotA", moduleId = "m1", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false)
-private val oneShotStepB = ObdStepMessage(signalId = "oneShotB", moduleId = "m2", command = "222AD0", responseHeader = "720", intervalMs = 0L, priority = false)
+private val stepA = ObdStepMessage(signalId = "sigA", moduleId = "m1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+private val stepB = ObdStepMessage(signalId = "sigB", moduleId = "m1", command = "222AF7", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+private val oneShotStepA = ObdStepMessage(signalId = "oneShotA", moduleId = "m1", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false, runOnce = false)
+private val oneShotStepB = ObdStepMessage(signalId = "oneShotB", moduleId = "m2", command = "222AD0", responseHeader = "720", intervalMs = 0L, priority = false, runOnce = false)
 
 private fun longIntervalSteps(count: Int, intervalMs: Long, priority: Boolean = false) = (0 until count).map {
     ObdStepMessage(
@@ -133,7 +152,7 @@ private fun longIntervalSteps(count: Int, intervalMs: Long, priority: Boolean = 
         command = "22%04X".format(0x1000 + it),
         responseHeader = "77A",
         intervalMs = intervalMs,
-        priority = priority,
+        priority = priority, runOnce = false,
     )
 }
 
@@ -1047,8 +1066,8 @@ class CxPollerTest {
         val first = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val second = appModule("p2", requestHeader = "711", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(first, second), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
-        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         assertEquals(appModuleSetup("710", "77A") + "222AB8", transport.writes)
@@ -1076,8 +1095,8 @@ class CxPollerTest {
             clock,
             timingDefaults = CxPoller.timingAfterInit(listOf("ATZ", "ATE0", "ATST19")),
         )
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
-        val oneShot = ObdStepMessage(signalId = "o", moduleId = "t", command = "2218A0", responseHeader = "775", intervalMs = 0L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "t", command = "2218A0", responseHeader = "775", intervalMs = 0L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         assertEquals("no timing before a module asks for its own", appModuleSetup("710", "77A") + "222AB8", transport.writes)
@@ -1107,7 +1126,7 @@ class CxPollerTest {
         val clock = FakeClock()
         val normal = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(normal, slowModule()), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         assertEquals(appModuleSetup("710", "77A") + listOf("ATAT1", "ATST32", "222AB8"), transport.writes)
@@ -1132,7 +1151,7 @@ class CxPollerTest {
         val clock = FakeClock()
         val module = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(module), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         poller.resetActiveModule()
@@ -1148,8 +1167,8 @@ class CxPollerTest {
         val first = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val second = appModule("p2", requestHeader = "720", responseHeader = "728")
         val (poller, transport) = setupTrackingPoller(listOf(first, second), clock, overrides = mapOf("ATCRA728" to "?"))
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
-        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "728", intervalMs = 0L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+        val oneShot = ObdStepMessage(signalId = "o", moduleId = "p2", command = "222AC0", responseHeader = "728", intervalMs = 0L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         poller.enqueueOneShot(emptyList(), listOf(oneShot))
@@ -1166,7 +1185,7 @@ class CxPollerTest {
         val clock = FakeClock()
         val module = appModule("p1", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(module), clock, overrides = mapOf("222AB8" to null), configureResync = true)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "p1", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
 
         poller.start(listOf(recurring))
         drive(clock, until = { "ATZ" in transport.writes })
@@ -1182,8 +1201,8 @@ class CxPollerTest {
         val filtered = ObdModuleMessage(moduleId = "f", protocol = 6L, setup = listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF"), exemptFromQuietBackoff = false)
         val app = appModule("a", requestHeader = "710", responseHeader = "77A")
         val (poller, transport) = setupTrackingPoller(listOf(filtered, app), clock)
-        val recurring = ObdStepMessage(signalId = "r", moduleId = "f", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false)
-        val oneShot = { id: String -> ObdStepMessage(signalId = id, moduleId = "a", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false) }
+        val recurring = ObdStepMessage(signalId = "r", moduleId = "f", command = "222AB8", responseHeader = "77A", intervalMs = 1000L, priority = false, runOnce = false)
+        val oneShot = { id: String -> ObdStepMessage(signalId = id, moduleId = "a", command = "222AC0", responseHeader = "77A", intervalMs = 0L, priority = false, runOnce = false) }
 
         poller.start(listOf(recurring))
         assertEquals(listOf("ATSP6", "ATSH710", "ATCF77A", "ATCMFFF", "222AB8"), transport.writes)
@@ -1227,7 +1246,7 @@ class CxPollerTest {
         command = "22%04X".format(did),
         responseHeader = "77A",
         intervalMs = 0L,
-        priority = false,
+        priority = false, runOnce = false,
     )
 
     @Test
@@ -1333,7 +1352,7 @@ class CxPollerTest {
         // 300 steps at 180 s start 600 ms apart, so one is due at every slot; 300 ms reads plus one
         // refilled one-shot per slot leave the bus saturated.
         val oneShots = (0 until 4).map { oneShotOn(moduleA, "oneShot$it", 0x3000 + it) }
-        val slow = ObdStepMessage(signalId = "slow", moduleId = "m1", command = "222FFF", responseHeader = "77A", intervalMs = 600_000L, priority = false)
+        val slow = ObdStepMessage(signalId = "slow", moduleId = "m1", command = "222FFF", responseHeader = "77A", intervalMs = 600_000L, priority = false, runOnce = false)
         val reads = readsOverDelayedTransport(
             listOf(slow) + longIntervalSteps(300, intervalMs = 180_000L),
             untilMs = 1_500_000L,
@@ -1363,7 +1382,7 @@ class CxPollerTest {
     }
 
     private fun shortSteps(count: Int) = (0 until count).map {
-        ObdStepMessage(signalId = "short$it", moduleId = "m1", command = "22%04X".format(0x2000 + it), responseHeader = "77A", intervalMs = 1_000L, priority = false)
+        ObdStepMessage(signalId = "short$it", moduleId = "m1", command = "22%04X".format(0x2000 + it), responseHeader = "77A", intervalMs = 1_000L, priority = false, runOnce = false)
     }
 
     @Test
@@ -1398,7 +1417,7 @@ class CxPollerTest {
     }
 
     private fun coreStep(id: String, did: Int, intervalMs: Long, priority: Boolean) =
-        ObdStepMessage(signalId = id, moduleId = "m1", command = "22%04X".format(did), responseHeader = "77A", intervalMs = intervalMs, priority = priority)
+        ObdStepMessage(signalId = id, moduleId = "m1", command = "22%04X".format(did), responseHeader = "77A", intervalMs = intervalMs, priority = priority, runOnce = false)
 
     private fun maxGapMs(times: List<Long>, untilMs: Long) = (listOf(0L) + times + untilMs).zipWithNext { a, b -> b - a }.max()
 
@@ -1432,10 +1451,10 @@ class CxPollerTest {
         assertTrue("without the flag the step is expected to wait behind overdue steps, gap $gap ms", gap > 720_000L)
     }
 
-    private val probe = ObdStepMessage(signalId = "probe", moduleId = "m1", command = "2218A0", responseHeader = "775", intervalMs = 120_000L, priority = false)
+    private val probe = ObdStepMessage(signalId = "probe", moduleId = "m1", command = "2218A0", responseHeader = "775", intervalMs = 120_000L, priority = false, runOnce = false)
 
     private fun followUp(signalId: String, command: String, moduleId: String = "m1") =
-        ObdStepMessage(signalId = signalId, moduleId = moduleId, command = command, responseHeader = "775", intervalMs = 1_000L, priority = false, followUpOf = "probe")
+        ObdStepMessage(signalId = signalId, moduleId = moduleId, command = command, responseHeader = "775", intervalMs = 1_000L, priority = false, runOnce = false, followUpOf = "probe")
 
     private val tp1 = followUp("tp1", "2218A1")
     private val tp2 = followUp("tp2", "2218A2")
@@ -1459,6 +1478,7 @@ class CxPollerTest {
         clock: FakeClock,
         session: CxCommandSession,
         oneShotQueueCapacity: Int = CxPoller.DEFAULT_ONE_SHOT_QUEUE_CAPACITY,
+        runOnceLedger: CxRunOnceLedger = CxRunOnceLedger(),
         sink: (CxPollExchange) -> Unit,
     ) = CxPoller(
         session = session,
@@ -1469,6 +1489,7 @@ class CxPollerTest {
         maxReadsPerSecond = 10,
         monotonicBaseNs = 0L,
         oneShotQueueCapacity = oneShotQueueCapacity,
+        runOnceLedger = runOnceLedger,
         sink = sink,
     )
 
@@ -1484,6 +1505,7 @@ class CxPollerTest {
     private fun followUpRun(
         responses: Map<String, String?> = emptyMap(),
         oneShotQueueCapacity: Int = CxPoller.DEFAULT_ONE_SHOT_QUEUE_CAPACITY,
+        runOnceLedger: CxRunOnceLedger = CxRunOnceLedger(),
         onExchange: (CxPollExchange) -> Unit = {},
     ): FollowUpRun {
         val clock = FakeClock()
@@ -1491,7 +1513,7 @@ class CxPollerTest {
         val session = CxCommandSession(transport, clock)
         transport.session = session
         val exchanges = mutableListOf<CxPollExchange>()
-        val poller = followUpPoller(clock, session, oneShotQueueCapacity) {
+        val poller = followUpPoller(clock, session, oneShotQueueCapacity, runOnceLedger) {
             exchanges.add(it)
             onExchange(it)
         }
@@ -1715,5 +1737,345 @@ class CxPollerTest {
         run.poller.stop()
 
         assertEquals(positiveReply("2218A1"), run.poller.latestSuccessful.getValue("tp1").rawResponseText)
+    }
+
+    private val dtcMemory = ObdStepMessage(signalId = "dtc", moduleId = "m1", command = "1902FF", responseHeader = "775", intervalMs = 0L, priority = false, runOnce = true)
+    private val dtcMemory2 = dtcMemory.copy(signalId = "dtc2", command = "1902AF")
+
+    @Test
+    fun aRunOnceStepRunsRightAfterTheFirstRecurringReadAheadOfOrdinaryOneShotsAndNeverAgain() {
+        val clock = FakeClock()
+        val held = mutableSetOf("222AB8")
+        val transport = HeldTransport(followUpReply(emptyMap()), held)
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session) { exchanges.add(it) }
+
+        poller.start(listOf(stepA, dtcMemory, dtcMemory2))
+        poller.enqueueOneShot(emptyList(), listOf(oneShotStepA))
+        held.clear()
+        transport.release()
+        drive(clock, until = { exchanges.size >= 4 })
+        assertEquals(listOf("sigA", "dtc", "dtc2", "oneShotA"), exchanges.take(4).map { it.signalId })
+        assertEquals(listOf(false, true, true, true), exchanges.take(4).map { it.oneShot })
+
+        drive(clock, maxSteps = 500, until = { clock.now() >= 600_000L })
+        poller.stop()
+
+        assertEquals(1, transport.writes.count { it == "1902FF" })
+        assertEquals(1, transport.writes.count { it == "1902AF" })
+        assertTrue("the recurring step keeps its schedule", transport.writes.count { it == "222AB8" } > 100)
+        assertEquals(1, exchanges.count { it.signalId == "dtc" })
+    }
+
+    @Test
+    fun aRunOnceStepsResultIsShownByTheLiveViewLikeAPlannedStep() {
+        val run = followUpRun()
+
+        run.poller.start(listOf(stepA, dtcMemory))
+        drive(run.clock, until = { run.exchanges.size >= 2 })
+        run.poller.stop()
+
+        assertEquals(positiveReply("1902FF"), run.poller.latestSuccessful.getValue("dtc").rawResponseText)
+    }
+
+    @Test
+    fun aRunOnceStepIsNotRunAgainWhenALaterPollerOfTheSameRecordingStarts() {
+        val clock = FakeClock()
+        val transport = ScriptedTransport(followUpReply(emptyMap()))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val ledger = CxRunOnceLedger()
+        val exchanges = mutableListOf<CxPollExchange>()
+
+        val first = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+        first.start(listOf(stepA, dtcMemory))
+        drive(clock, until = { exchanges.any { it.signalId == "dtc" } })
+        first.stop()
+        val second = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+        second.start(listOf(stepA, dtcMemory))
+        drive(clock, maxSteps = 200, until = { clock.now() >= 60_000L })
+        second.stop()
+
+        assertTrue(ledger.isDone("dtc"))
+        assertEquals(1, transport.writes.count { it == "1902FF" })
+        assertEquals(1, exchanges.count { it.signalId == "dtc" })
+    }
+
+    @Test
+    fun aRunOnceStepStillWaitingWhenThePollerStopsIsReportedCancelledAndRunsOnTheNextOne() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("222AB8"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val ledger = CxRunOnceLedger()
+        val exchanges = mutableListOf<CxPollExchange>()
+
+        val first = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+        first.start(listOf(stepA, dtcMemory))
+        first.stop()
+
+        assertEquals(listOf("dtc"), exchanges.map { it.signalId })
+        assertEquals(ObdTransportStatusMessage.CANCELLED, exchanges.single().transport)
+        assertTrue(exchanges.single().oneShot && exchanges.single().rawBytes.isEmpty())
+        assertFalse(ledger.isDone("dtc"))
+
+        val next = followUpRun(runOnceLedger = ledger)
+        next.poller.start(listOf(stepA, dtcMemory))
+        drive(next.clock, until = { next.exchanges.size >= 2 })
+        next.poller.stop()
+
+        assertEquals(ObdTransportStatusMessage.OK, next.exchanges.single { it.signalId == "dtc" }.transport)
+        assertTrue(ledger.isDone("dtc"))
+    }
+
+    @Test
+    fun aRunOnceStepInFlightWhenThePollerStopsIsReportedCancelledOnceAndRunsOnTheNextOne() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("1902FF"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val ledger = CxRunOnceLedger()
+        val exchanges = mutableListOf<CxPollExchange>()
+
+        val first = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+        first.start(listOf(stepA, dtcMemory))
+        drive(clock, until = { "1902FF" in transport.writes })
+        first.stop()
+        transport.release()
+
+        assertEquals(listOf("1902FF"), transport.writes.filter { it.startsWith("19") })
+        val dtc = exchanges.filter { it.signalId == "dtc" }
+        assertEquals("the late answer must not add a second result", 1, dtc.size)
+        assertEquals(ObdTransportStatusMessage.CANCELLED, dtc.single().transport)
+        assertTrue(dtc.single().oneShot && dtc.single().rawBytes.isEmpty())
+        assertFalse(ledger.isDone("dtc"))
+
+        val next = followUpRun(runOnceLedger = ledger)
+        next.poller.start(listOf(stepA, dtcMemory))
+        drive(next.clock, until = { next.exchanges.size >= 2 })
+        next.poller.stop()
+
+        assertEquals(1, next.reads.count { it == "1902FF" })
+        assertTrue(ledger.isDone("dtc"))
+    }
+
+    @Test
+    fun anInFlightOneShotAndTheFollowUpsOfAnInFlightBatchProbeAreReportedCancelledOnStop() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("2218A0", "222AC0"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = followUpPoller(clock, session) { exchanges.add(it) }
+
+        poller.start(emptyList())
+        poller.enqueueOneShot(emptyList(), listOf(probe.copy(intervalMs = 0L), tp1, tp2, oneShotStepA))
+        poller.stop()
+        transport.release()
+
+        assertEquals(listOf("probe", "tp1", "tp2", "oneShotA"), exchanges.map { it.signalId })
+        assertTrue(exchanges.all { it.transport == ObdTransportStatusMessage.CANCELLED && it.oneShot })
+    }
+
+    @Test
+    fun aRunOnceStepThatTimedOutCountsAsRun() {
+        val ledger = CxRunOnceLedger()
+        val run = followUpRun(mapOf("1902FF" to null), runOnceLedger = ledger)
+
+        run.poller.start(listOf(dtcMemory))
+        drive(run.clock, until = { run.exchanges.isNotEmpty() })
+        run.poller.stop()
+
+        assertEquals(ObdTransportStatusMessage.TIMEOUT, run.exchanges.single().transport)
+        assertTrue(ledger.isDone("dtc"))
+    }
+
+    @Test
+    fun aRunOnceStepsLinkLevelOutcomeDoesNotCountAsRun() {
+        class Scenario(val name: String, val expected: ObdTransportStatusMessage, val provoke: (FlakyTransport, CxCommandSession) -> Unit)
+        val scenarios = listOf(
+            Scenario("write failed", ObdTransportStatusMessage.WRITE_FAILED) { transport, _ -> transport.unwritable.add("1902FF") },
+            Scenario("disconnected", ObdTransportStatusMessage.DISCONNECTED) { transport, session ->
+                transport.responseFor = { command -> if (command == "1902FF") null else "OK" }
+                transport.afterWrite = { command -> if (command == "1902FF") session.onDisconnected() }
+            },
+            Scenario("cancelled", ObdTransportStatusMessage.CANCELLED) { transport, session ->
+                transport.responseFor = { command -> if (command == "1902FF") null else "OK" }
+                transport.afterWrite = { command -> if (command == "1902FF") session.cancel() }
+            },
+        )
+        for (scenario in scenarios) {
+            val clock = FakeClock()
+            val transport = FlakyTransport { "OK" }
+            val session = CxCommandSession(transport, clock)
+            transport.session = session
+            val ledger = CxRunOnceLedger()
+            val exchanges = mutableListOf<CxPollExchange>()
+            scenario.provoke(transport, session)
+
+            val poller = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+            poller.start(listOf(dtcMemory))
+            poller.stop()
+
+            assertEquals(scenario.name, scenario.expected, exchanges.first { it.signalId == "dtc" }.transport)
+            assertFalse(scenario.name, ledger.isDone("dtc"))
+        }
+    }
+
+    @Test
+    fun aRunOnceStepWhoseModuleSetupFailedRunsAgainAfterTheNextSuccessfulReadOnTheSamePoller() {
+        val responses = mutableMapOf<String, String?>("ATSH720" to "?")
+        val ledger = CxRunOnceLedger()
+        val run = followUpRun(responses, runOnceLedger = ledger)
+        val onOtherModule = dtcMemory.copy(moduleId = "m2")
+
+        run.poller.start(listOf(stepA, onOtherModule))
+        drive(run.clock, until = { run.exchanges.any { it.signalId == "dtc" } })
+        assertEquals(ObdTransportStatusMessage.WRITE_FAILED, run.exchanges.single { it.signalId == "dtc" }.transport)
+        assertEquals("setup failures show in the live view", ObdTransportStatusMessage.WRITE_FAILED, run.poller.latestExchanges.getValue("dtc").transport)
+        assertFalse(ledger.isDone("dtc"))
+
+        responses.remove("ATSH720")
+        drive(run.clock, maxSteps = 100, until = { run.exchanges.count { it.signalId == "dtc" } >= 2 })
+        run.poller.stop()
+
+        assertEquals(
+            listOf(ObdTransportStatusMessage.WRITE_FAILED, ObdTransportStatusMessage.OK),
+            run.exchanges.filter { it.signalId == "dtc" }.map { it.transport },
+        )
+        assertTrue(ledger.isDone("dtc"))
+    }
+
+    @Test
+    fun aRunOnceStepWhoseModuleSetupFailedRunsAgainAfterAResyncWithoutAnyOtherRead() {
+        val responses = mutableMapOf<String, String?>("ATSH720" to "?")
+        val ledger = CxRunOnceLedger()
+        val run = followUpRun(responses, runOnceLedger = ledger)
+
+        run.poller.start(listOf(dtcMemory.copy(moduleId = "m2")))
+        drive(run.clock, maxSteps = 20)
+        assertEquals(1, run.exchanges.size)
+        assertFalse(ledger.isDone("dtc"))
+
+        responses.remove("ATSH720")
+        run.poller.resetActiveModule()
+        drive(run.clock, maxSteps = 20, until = { run.exchanges.size >= 2 })
+        run.poller.stop()
+
+        assertEquals(ObdTransportStatusMessage.OK, run.exchanges.last().transport)
+        assertTrue(ledger.isDone("dtc"))
+    }
+
+    @Test
+    fun aRunOnceStepThatKeepsFailingIsAttemptedAtMostThreeTimesPerRecording() {
+        val ledger = CxRunOnceLedger()
+        val run = followUpRun(mapOf("ATSH720" to "?"), runOnceLedger = ledger)
+
+        run.poller.start(listOf(stepA, dtcMemory.copy(moduleId = "m2")))
+        drive(run.clock, maxSteps = 500, until = { run.clock.now() >= 60_000L })
+        run.poller.stop()
+
+        assertEquals(
+            List(3) { ObdTransportStatusMessage.WRITE_FAILED },
+            run.exchanges.filter { it.signalId == "dtc" }.map { it.transport },
+        )
+        assertEquals(3, run.transport.writes.count { it == "ATSH720" })
+        assertTrue("given up on, so it counts as done", ledger.isDone("dtc"))
+
+        val next = followUpRun(runOnceLedger = ledger)
+        next.poller.start(listOf(dtcMemory))
+        drive(next.clock, maxSteps = 20)
+        next.poller.stop()
+        assertTrue("a later poller of the recording leaves it alone", next.exchanges.isEmpty())
+    }
+
+    @Test
+    fun theFollowUpsOfARunOnceProbeSurviveALinkLossBetweenTheProbeAndTheirReads() {
+        val clock = FakeClock()
+        val transport = HeldTransport(followUpReply(emptyMap()), held = setOf("2218A1"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val ledger = CxRunOnceLedger()
+        val exchanges = mutableListOf<CxPollExchange>()
+        val plan = listOf(probe.copy(intervalMs = 0L, runOnce = true), tp1, tp2)
+
+        val first = followUpPoller(clock, session, runOnceLedger = ledger) { exchanges.add(it) }
+        first.start(plan)
+        drive(clock, until = { "2218A1" in transport.writes })
+        first.stop()
+
+        assertEquals(listOf("probe", "tp1", "tp2"), exchanges.map { it.signalId })
+        assertEquals(listOf(ObdTransportStatusMessage.OK, ObdTransportStatusMessage.CANCELLED, ObdTransportStatusMessage.CANCELLED), exchanges.map { it.transport })
+
+        val next = followUpRun(runOnceLedger = ledger)
+        next.poller.start(plan)
+        drive(next.clock, until = { next.exchanges.size >= 2 })
+        next.poller.stop()
+
+        assertEquals("the probe is not read again", listOf("2218A1", "2218A2"), next.reads)
+        assertTrue(next.exchanges.all { it.transport == ObdTransportStatusMessage.OK })
+    }
+
+    @Test
+    fun aRunOnceProbeQueuesItsFollowUpsOnAPositiveReply() {
+        val run = followUpRun()
+
+        run.poller.start(listOf(probe.copy(intervalMs = 0L, runOnce = true), tp1, tp2))
+        drive(run.clock, maxSteps = 100, until = { run.clock.now() >= 300_000L })
+        run.poller.stop()
+
+        assertEquals(listOf("probe", "tp1", "tp2"), run.exchanges.map { it.signalId })
+        assertEquals(listOf("2218A0", "2218A1", "2218A2"), run.reads)
+    }
+
+    @Test
+    fun runOnceStepsThatDoNotFitTheQueueAreReportedCancelled() {
+        val run = followUpRun(oneShotQueueCapacity = 1)
+
+        run.poller.start(listOf(dtcMemory, dtcMemory2))
+        run.poller.stop()
+
+        assertEquals(listOf("dtc", "dtc2"), run.exchanges.map { it.signalId })
+        assertTrue(run.exchanges.all { it.transport == ObdTransportStatusMessage.CANCELLED && it.oneShot })
+        assertTrue(run.reads.isEmpty())
+    }
+
+    @Test
+    fun runOnceStepsTakeNoPartInIdleVehicleDetectionOrQuietBackoff() {
+        val clock = FakeClock()
+        val responses = mutableMapOf<String, String?>("ATSP6" to "OK", "222AB8" to "NO DATA", "1902FF" to "775025901")
+        var idleCalls = 0
+        val exchanges = mutableListOf<CxPollExchange>()
+        val poller = buildPoller(
+            responses,
+            clock,
+            idleVehicleStopAfterMs = 5000L,
+            onIdleVehicleDetected = { idleCalls++ },
+            sink = { exchanges.add(it) },
+        )
+
+        poller.start(listOf(stepA, dtcMemory))
+        drive(clock, maxSteps = 200, until = { idleCalls > 0 })
+
+        assertEquals(1, idleCalls)
+        assertEquals(1, exchanges.count { it.signalId == "dtc" })
+    }
+
+    @Test
+    fun aRunOnceStepDoesNotCountAsAStepOfItsModuleForQuietBackoff() {
+        val clock = FakeClock()
+        val responses = mutableMapOf<String, String?>("ATSP6" to "OK", "222AB8" to "NO DATA", "1902FF" to "775025901")
+        val readsAtMs = mutableListOf<Pair<String, Long>>()
+        val poller = buildPoller(responses, clock, sink = { readsAtMs.add(it.signalId to clock.now()) }, quietModuleBackoffMs = 600_000L)
+
+        poller.start(listOf(stepA, dtcMemory))
+        drive(clock, maxSteps = 100, until = { clock.now() >= 30_000L })
+        poller.stop()
+
+        val early = readsAtMs.filter { it.second < 30_000L }.map { it.first }
+        assertEquals("one NO DATA already quiets a module with a single recurring step", 1, early.count { it == "sigA" })
+        assertEquals(1, early.count { it == "dtc" })
     }
 }

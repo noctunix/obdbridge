@@ -763,7 +763,7 @@ internal constructor(
         steps: List<ObdStepMessage>,
         callback: (Result<ObdOneShotEnqueueResultMessage>) -> Unit,
     ) {
-        followUpProblem(steps)?.let {
+        oneShotBatchProblem(steps)?.let {
             callback(Result.failure(IllegalArgumentException(it)))
             return
         }

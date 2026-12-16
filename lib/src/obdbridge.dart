@@ -81,7 +81,7 @@ class ObdBridge {
   /// [ObdBridgeCommandRejectedException] without calling native at all if
   /// any is rejected, and [ArgumentError] if a step's
   /// [ObdStepMessage.followUpOf] does not name a step of [plan] that is not
-  /// itself a follow-up.
+  /// itself a follow-up, or a follow-up is also [ObdStepMessage.runOnce].
   Future<bool> startLive(ObdPlanMessage plan) {
     _checkPlan(plan);
     return _native.startLive(plan);
@@ -104,9 +104,11 @@ class ObdBridge {
   /// [policy] exactly like [startLive]/[startRecording]; throws
   /// [ObdBridgeCommandRejectedException] without calling native at all if
   /// any is rejected. A step's [ObdStepMessage.followUpOf] must name another,
-  /// non-follow-up step of [steps], otherwise this throws [ArgumentError].
-  /// Otherwise forwards to [NativeObdApi.enqueueOneShot] — see its doc
-  /// comment for what native does with the batch.
+  /// non-follow-up step of [steps], and no step may be
+  /// [ObdStepMessage.runOnce] (every step of a batch already runs once);
+  /// otherwise this throws [ArgumentError]. Forwards to
+  /// [NativeObdApi.enqueueOneShot] — see its doc comment for what native
+  /// does with the batch.
   Future<ObdOneShotEnqueueResultMessage> enqueueOneShot(
     List<ObdModuleMessage> modules,
     List<ObdStepMessage> steps,
@@ -115,6 +117,15 @@ class ObdBridge {
       ...modules.expand((module) => module.setup),
       ...steps.map((step) => step.command),
     ]);
+    for (final step in steps) {
+      if (step.runOnce) {
+        throw ArgumentError.value(
+          step.signalId,
+          'runOnce',
+          'a one-shot batch step already runs once',
+        );
+      }
+    }
     _checkFollowUps(steps);
     return _native.enqueueOneShot(modules, steps);
   }
@@ -138,9 +149,9 @@ class ObdBridge {
   /// any is rejected.
   ///
   /// Throws [ArgumentError] if a step's [ObdStepMessage.followUpOf] does not
-  /// name a step of the plan that is not itself a follow-up, or if
-  /// [request.bufferFilePath] does not contain
-  /// `{sessionId}`: native mints a new session id per start, and a fixed path
+  /// name a step of the plan that is not itself a follow-up, if a follow-up is
+  /// also [ObdStepMessage.runOnce], or if [request.bufferFilePath] does not
+  /// contain `{sessionId}`: native mints a new session id per start, and a fixed path
   /// would make every trip append to the same buffer.
   Future<void> setAutoRecording(ObdStartRecordingRequest? request) {
     if (request != null) {
@@ -184,7 +195,8 @@ class ObdBridge {
 
   /// Throws [ArgumentError] unless every [ObdStepMessage.followUpOf] in
   /// [steps] names the `signalId` of a step in [steps] that is not itself a
-  /// follow-up, which rules out unknown ids, self references and chains.
+  /// follow-up, which rules out unknown ids, self references and chains, and
+  /// no follow-up is [ObdStepMessage.runOnce].
   void _checkFollowUps(List<ObdStepMessage> steps) {
     final ids = {for (final step in steps) step.signalId};
     final followUpIds = {
@@ -194,6 +206,13 @@ class ObdBridge {
     for (final step in steps) {
       final target = step.followUpOf;
       if (target == null) continue;
+      if (step.runOnce) {
+        throw ArgumentError.value(
+          step.signalId,
+          'runOnce',
+          'a follow-up cannot also be run-once',
+        );
+      }
       if (!ids.contains(target)) {
         throw ArgumentError.value(
           target,

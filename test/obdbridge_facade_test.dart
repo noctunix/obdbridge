@@ -113,6 +113,7 @@ ObdStepMessage _step(
   String command, {
   String signalId = 'signal',
   String? followUpOf,
+  bool runOnce = false,
 }) => ObdStepMessage(
   signalId: signalId,
   moduleId: 'm1',
@@ -120,6 +121,7 @@ ObdStepMessage _step(
   responseHeader: '7E8',
   intervalMs: 1000,
   followUpOf: followUpOf,
+  runOnce: runOnce,
 );
 
 ObdPlanMessage _plan({
@@ -427,6 +429,7 @@ void main() {
   });
 
   _followUpGroup();
+  _runOnceGroup();
 }
 
 void _followUpGroup() {
@@ -545,6 +548,88 @@ void _followUpGroup() {
         ObdStepMessage.decode(_step('2218A0').encode()).followUpOf,
         isNull,
       );
+    });
+  });
+}
+
+void _runOnceGroup() {
+  group('run-once steps', () {
+    late _FakeNativeObdApi fake;
+    late ObdBridge bridge;
+
+    ObdStartRecordingRequest request(List<ObdStepMessage> steps) =>
+        ObdStartRecordingRequest(
+          sessionId: 'template',
+          vehicleId: 'v1',
+          bufferFilePath: '/tmp/trips/{sessionId}.jsonl',
+          startedAtEpochMs: 0,
+          plan: _plan(steps: steps),
+          options: _options(),
+        );
+
+    final planCalls = <String, void Function(ObdBridge, List<ObdStepMessage>)>{
+      'startLive': (bridge, steps) => bridge.startLive(_plan(steps: steps)),
+      'startRecording': (bridge, steps) =>
+          bridge.startRecording(request(steps)),
+      'setAutoRecording': (bridge, steps) =>
+          bridge.setAutoRecording(request(steps)),
+    };
+
+    setUp(() {
+      fake = _FakeNativeObdApi();
+      bridge = ObdBridge(_AllowAllPolicy(), nativeApi: fake);
+    });
+
+    for (final entry in planCalls.entries) {
+      group(entry.key, () {
+        test('accepts a run-once step, also as a probe', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A0', signalId: 'recurring'),
+              _step('1902FF', signalId: 'dtc', runOnce: true),
+              _step('2218A1', signalId: 'detail', followUpOf: 'dtc'),
+            ]),
+            returnsNormally,
+          );
+        });
+
+        test('rejects a follow-up that is also run-once', () {
+          expect(
+            () => entry.value(bridge, [
+              _step('2218A0', signalId: 'probe'),
+              _step(
+                '2218A1',
+                signalId: 'a',
+                followUpOf: 'probe',
+                runOnce: true,
+              ),
+            ]),
+            throwsArgumentError,
+          );
+          expect(fake.lastStartLivePlan, isNull);
+          expect(fake.lastStartRecordingRequest, isNull);
+          expect(fake.setAutoRecordingCalls, 0);
+        });
+      });
+    }
+
+    test('enqueueOneShot rejects a run-once step without reaching native', () {
+      expect(
+        () => bridge.enqueueOneShot(const [], [
+          _step('2218A0', signalId: 'a'),
+          _step('1902FF', signalId: 'dtc', runOnce: true),
+        ]),
+        throwsArgumentError,
+      );
+      expect(fake.lastEnqueuedSteps, isNull);
+    });
+
+    test('the field survives the channel encoding and defaults to false', () {
+      final step = _step('1902FF', signalId: 'dtc', runOnce: true);
+
+      expect(ObdStepMessage.decode(step.encode()), step);
+      expect(ObdStepMessage.decode(step.encode()).runOnce, isTrue);
+      expect(ObdStepMessage.decode(_step('2218A0').encode()).runOnce, isFalse);
     });
   });
 }

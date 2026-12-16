@@ -143,6 +143,7 @@ class ObdStepMessage {
     required this.intervalMs,
     this.priority = false,
     this.followUpOf,
+    this.runOnce = false,
   });
 
   String signalId;
@@ -171,6 +172,28 @@ class ObdStepMessage {
   /// [intervalMs] is ignored. For an ECU that answers only briefly after a
   /// probe. It must name a step that is not itself a follow-up.
   String? followUpOf;
+
+  /// Whether this step runs exactly once per recording (or live session)
+  /// instead of recurring. When polling starts it is queued as a priority
+  /// one-shot: behind the priority one-shots already waiting, ahead of every
+  /// other one, in plan order among the run-once steps. It runs after the
+  /// first due recurring read, not before it. [intervalMs] is ignored.
+  ///
+  /// An answer, a timeout, an overflow or a guard rejection counts as having
+  /// run: the step is not repeated, also not when the recording reconnects
+  /// after a dropped link. A link-level outcome (module setup failed, write
+  /// failed, link lost, or the poller stopped while the step waited or was in
+  /// flight) does not count; it is reported `cancelled` or with its failure,
+  /// and the step is queued again after the next successful read or a resync,
+  /// and on the next connection of the recording, at most three attempts in
+  /// total. The follow-ups of a run-once step are handled the same way.
+  ///
+  /// Its result surfaces like a one-shot result, through
+  /// [ObdEventsApi.onOneShotResult] with `oneShot: true`. Run-once steps take
+  /// no part in quiet-module backoff or idle-vehicle detection. Invalid
+  /// together with [followUpOf], and in an `enqueueOneShot` batch, where every
+  /// step already runs once.
+  bool runOnce;
 }
 
 /// What a recording does once [ObdLimitsMessage.maxConsecutiveTimeouts] is reached.

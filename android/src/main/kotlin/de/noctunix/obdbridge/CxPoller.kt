@@ -109,6 +109,11 @@ private class AdapterSetupTracker {
  * A step with [ObdStepMessage.followUpOf] is never scheduled itself: when the step it names
  * completes with a positive reply ([isPositiveReply]), it is queued as a priority one-shot, which
  * is how an ECU that answers only briefly after a probe gets its further reads within seconds.
+ * A step with [ObdStepMessage.runOnce] is not a recurring entry either: [start] queues it once
+ * as a priority one-shot, unless [runOnceLedger] says it was dealt with already. An attempt that
+ * ends in a link-level outcome ([NOT_COUNTED_AS_RUN]) keeps it pending on this poller, queued again
+ * after the next successful read or a resync, within the ledger's attempt budget. The follow-ups of
+ * a run-once probe are tracked the same way.
  */
 class CxPoller(
     private val session: CxCommandSession,
@@ -174,6 +179,10 @@ class CxPoller(
      * [timingAfterInit]; restored when the poller switches from a module whose setup sets its
      * own timing to one whose setup does not. */
     private val timingDefaults: List<String> = timingAfterInit(emptyList()),
+    /** What the recording this poller belongs to already did with its [ObdStepMessage.runOnce]
+     * steps; the recording hands the same ledger to every poller it starts, which is what makes
+     * such a step run once per recording rather than once per connection. */
+    private val runOnceLedger: CxRunOnceLedger = CxRunOnceLedger(),
 ) {
     /** [lastRunAtMs] (`-1` until the first run) breaks ties in [scheduleNext] between two due
      * entries whose interval and deadline come out equal, in favour of the one that ran longest
@@ -236,6 +245,17 @@ class CxPoller(
     /** The follow-up steps of each probe step of the plan, by the probe's `signalId`, in plan
      * order. */
     private var followUpsByProbe: Map<String, List<ObdStepMessage>> = emptyMap()
+
+    /** The `signalId`s of the plan's run-once steps that have follow-ups. */
+    private var runOnceProbeIds: Set<String> = emptySet()
+
+    /** Run-once steps (and follow-ups of run-once probes) whose last attempt ended without a
+     * counted result and that still have attempts left; queued again by [requeuePendingRunOnce]. */
+    private val pendingRunOnce = mutableListOf<ObdStepMessage>()
+
+    /** The one-shot [scheduleNext] handed out that has not completed yet, so [stop] can report it
+     * instead of letting its late callback vanish. */
+    private var inFlightOneShot: QueuedStep? = null
     private var activeModuleId: String? = null
     private val adapterSetup = AdapterSetupTracker()
 
@@ -262,7 +282,11 @@ class CxPoller(
     val oneShotQueueDepth: Int get() = oneShotQueue.size
 
     /** Begins polling [allSteps], except its follow-up steps, which only run once the step they
-     * name answers positively. Steps sharing one interval start spread evenly across it rather
+     * name answers positively, and its run-once steps, which are queued as priority one-shots in
+     * plan order unless [runOnceLedger] already counts them as done. The follow-ups of a done
+     * run-once probe that answered positively and have not been dealt with are queued too. Run-once
+     * steps are not recurring entries, so they take no part in quiet-module backoff or
+     * idle-vehicle detection. Steps sharing one interval start spread evenly across it rather
      * than all at once: a plan with many long-interval steps would otherwise open every
      * connection with one read of each of them back to back. A step whose interval it shares
      * with no other is due immediately. */
@@ -270,8 +294,11 @@ class CxPoller(
         forgetAdapterState()
         overdueSlotNext = false
         val now = clock.now()
-        val (followUps, steps) = allSteps.partition { it.followUpOf != null }
+        val (followUps, others) = allSteps.partition { it.followUpOf != null }
+        val (runOnce, steps) = others.partition { it.runOnce }
         followUpsByProbe = followUps.groupBy { it.followUpOf.orEmpty() }
+        runOnceProbeIds = runOnce.map { it.signalId }.filter { it in followUpsByProbe }.toSet()
+        pendingRunOnce.clear()
         val groupSizes = steps.groupingBy { it.intervalMs }.eachCount()
         val groupIndex = mutableMapOf<Long, Int>()
         entries = steps.map { step ->
@@ -279,6 +306,13 @@ class CxPoller(
             groupIndex[step.intervalMs] = index + 1
             Entry(step, now + step.intervalMs * index / groupSizes.getValue(step.intervalMs))
         }
+        queuePriorityOneShots(runOnce.filter { !runOnceLedger.isDone(it.signalId) }, owesResult = true)
+        queuePriorityOneShots(
+            runOnce
+                .filter { runOnceLedger.isDone(it.signalId) && runOnceLedger.isPositiveProbe(it.signalId) }
+                .flatMap { followUpsByProbe[it.signalId].orEmpty() }
+                .filter { !runOnceLedger.isDone(it.signalId) },
+        )
         scheduleNext()
     }
 
@@ -291,7 +325,9 @@ class CxPoller(
         // "queue cleared when the recording ends" requirement. Every step still waiting here was
         // already accepted by a prior enqueueOneShot call, so dropping it silently would break
         // that call's "exactly one result event" contract just as much as never reporting it at
-        // all would.
+        // all would. The same holds for the one in flight: its late callback returns early on
+        // [stopped], so it is reported here, once.
+        cancelInFlightOneShot()
         cancelQueuedOneShots()
     }
 
@@ -320,12 +356,15 @@ class CxPoller(
         // Picks the new work up immediately, in whatever idle time is available right now,
         // rather than waiting for a scheduled wake-up this enqueue happened to arrive before. A
         // poll already in flight picks it up from its own completion instead.
-        if (!pollInFlight) {
-            scheduledTask?.cancel()
-            scheduledTask = null
-            scheduleNext()
-        }
+        rescheduleIfIdle()
         return ObdOneShotEnqueueResultMessage.ACCEPTED
+    }
+
+    private fun rescheduleIfIdle() {
+        if (pollInFlight) return
+        scheduledTask?.cancel()
+        scheduledTask = null
+        scheduleNext()
     }
 
     private fun insertPriorityOneShots(steps: List<QueuedStep>) {
@@ -333,21 +372,22 @@ class CxPoller(
         oneShotQueue.addAll(if (firstOrdinary < 0) oneShotQueue.size else firstOrdinary, steps)
     }
 
-    /** Queues [followUps] of a probe that just answered positively as priority one-shots, in the
-     * given order. Plan follow-ups already waiting are skipped; those of a host-enqueued probe
-     * ([hostEnqueued]) each owe the host exactly one result, so none is skipped and, if the
-     * poller has meanwhile stopped, they are reported as [ObdTransportStatusMessage.CANCELLED].
-     * They are dropped as a batch, each reported the same way, when the queue has no room: the
-     * host has no call to answer with [ObdOneShotEnqueueResultMessage.QUEUE_FULL] here. Never
-     * schedules — the caller is mid-completion and does so right after. */
-    private fun queueFollowUps(followUps: List<ObdStepMessage>, hostEnqueued: Boolean = false) {
+    /** Queues [steps] as priority one-shots, in the given order: the follow-ups of a probe that
+     * just answered positively, or the run-once steps of a starting plan. Follow-ups of a plan
+     * step already waiting are skipped; steps that [owesResult] — those of a host-enqueued probe
+     * and run-once steps — each owe exactly one result, so none is skipped and, if the poller
+     * has meanwhile stopped, they are reported as [ObdTransportStatusMessage.CANCELLED]. They
+     * are dropped as a batch, each reported the same way, when the queue has no room: there is no
+     * call to answer with [ObdOneShotEnqueueResultMessage.QUEUE_FULL] here. Never schedules — the
+     * caller does so right after. */
+    private fun queuePriorityOneShots(steps: List<ObdStepMessage>, owesResult: Boolean = false) {
         if (stopped) {
-            if (hostEnqueued) followUps.forEach(::reportCancelled)
+            if (owesResult) steps.forEach(::reportCancelled)
             return
         }
-        val waiting = followUps
-            .filter { followUp ->
-                hostEnqueued || oneShotQueue.none { it.step.signalId == followUp.signalId && it.step.followUpOf == followUp.followUpOf }
+        val waiting = steps
+            .filter { step ->
+                owesResult || oneShotQueue.none { it.step.signalId == step.signalId && it.step.followUpOf == step.followUpOf }
             }
             .map { QueuedStep(it.copy(priority = true)) }
         if (oneShotQueue.size + waiting.size > oneShotQueueCapacity) {
@@ -361,7 +401,7 @@ class CxPoller(
      * is done: queued if [positive], otherwise reported cancelled, since they will never run. */
     private fun settleFollowUps(queued: QueuedStep, positive: Boolean) {
         if (queued.followUps.isEmpty()) return
-        if (positive) queueFollowUps(queued.followUps, hostEnqueued = true) else queued.followUps.forEach(::reportCancelled)
+        if (positive) queuePriorityOneShots(queued.followUps, owesResult = true) else queued.followUps.forEach(::reportCancelled)
     }
 
     /** Called after a resync attempt (success or failure) — a resync wipes the adapter's module
@@ -370,6 +410,18 @@ class CxPoller(
      * or not. */
     fun resetActiveModule() {
         forgetAdapterState()
+        if (requeuePendingRunOnce()) rescheduleIfIdle()
+    }
+
+    /** Queues the run-once steps that still await a counted result again, ahead of ordinary
+     * one-shots; returns whether there were any. Called once the link has proven itself again: a
+     * successful read, or a resync. */
+    private fun requeuePendingRunOnce(): Boolean {
+        if (stopped || pendingRunOnce.isEmpty()) return false
+        val steps = pendingRunOnce.toList()
+        pendingRunOnce.clear()
+        queuePriorityOneShots(steps, owesResult = true)
+        return true
     }
 
     /** A wrongly skipped `ATSH` would send the next read to the wrong ECU, so every path that
@@ -442,7 +494,9 @@ class CxPoller(
             scheduledTask = null
             pollInFlight = true
             oneShotsSinceRecurring = minOf(oneShotsSinceRecurring + 1, MAX_ONE_SHOT_RUN)
-            runOneShot(oneShotQueue.removeFirst())
+            val queued = oneShotQueue.removeFirst()
+            inFlightOneShot = queued
+            runOneShot(queued)
             return
         }
         if (next != null) {
@@ -621,8 +675,9 @@ class CxPoller(
                 latestSuccessful[entry.step.signalId] = exchange
                 consecutiveFailures = 0
                 resyncCyclesSinceSuccess = 0
+                requeuePendingRunOnce()
                 followUpsByProbe[entry.step.signalId]?.let { followUps ->
-                    if (isPositiveReply(entry.step, result.responseText)) queueFollowUps(followUps)
+                    if (isPositiveReply(entry.step, result.responseText)) queuePriorityOneShots(followUps)
                 }
                 noDataFlags[entry.step.signalId] = (result.responseText == "NO DATA")
                 updateQuietModuleTracking(entry.step.moduleId, result.responseText == "NO DATA")
@@ -700,13 +755,13 @@ class CxPoller(
         lastIssuedAtMs = clock.now()
         session.execute(step.command, readDeadlineMsFor(step.moduleId)) { result ->
             if (stopped) return@execute
+            inFlightOneShot = null
             val receivedAtEpochMs = System.currentTimeMillis()
             val nowNanos = SystemClock.elapsedRealtimeNanos()
             val monotonicElapsedNs = nowNanos - monotonicBaseNs
             val durationNs = nowNanos - startNanos
             val transport = toTransportStatusMessage(result.outcome)
-            if (step.followUpOf != null) {
-                // A follow-up is shown like a planned step.
+            if (shownLikePlannedStep(step)) {
                 val exchange = ObdSignalExchangeMessage(
                     signalId = step.signalId,
                     transport = transport,
@@ -737,13 +792,26 @@ class CxPoller(
             if (transport == ObdTransportStatusMessage.OK) {
                 consecutiveFailures = 0
                 resyncCyclesSinceSuccess = 0
+                requeuePendingRunOnce()
             } else {
                 // Same reasoning as `pollStep`'s own branch: a resync this failure can trigger
                 // wipes the adapter's module selection.
                 forgetAdapterState()
                 onFailure()
             }
-            settleFollowUps(queued, positive = transport == ObdTransportStatusMessage.OK && isPositiveReply(step, result.responseText))
+            val positive = transport == ObdTransportStatusMessage.OK && isPositiveReply(step, result.responseText)
+            if (isTrackedOnce(step)) {
+                if (transport in NOT_COUNTED_AS_RUN) {
+                    recordUncountedAttempt(step)
+                } else {
+                    runOnceLedger.markDone(step.signalId)
+                    if (step.runOnce && positive) {
+                        runOnceLedger.markPositiveProbe(step.signalId)
+                        followUpsByProbe[step.signalId]?.let { queuePriorityOneShots(it) }
+                    }
+                }
+            }
+            settleFollowUps(queued, positive)
             pollInFlight = false
             if (!stopped) scheduleNext()
         }
@@ -755,9 +823,18 @@ class CxPoller(
      * [recordFailure]'s own doc comment on why this still updates [lastIssuedAtMs]. */
     private fun reportOneShotFailure(queued: QueuedStep, transport: ObdTransportStatusMessage) {
         val step = queued.step
+        inFlightOneShot = null
         val nowEpochMs = System.currentTimeMillis()
         val monotonicElapsedNs = SystemClock.elapsedRealtimeNanos() - monotonicBaseNs
         lastIssuedAtMs = clock.now()
+        if (shownLikePlannedStep(step)) {
+            latestExchanges[step.signalId] = ObdSignalExchangeMessage(
+                signalId = step.signalId,
+                transport = transport,
+                receivedAtEpochMs = nowEpochMs,
+                monotonicElapsedNs = monotonicElapsedNs,
+            )
+        }
         sink?.invoke(
             CxPollExchange(
                 signalId = step.signalId,
@@ -771,10 +848,34 @@ class CxPoller(
                 oneShot = true,
             ),
         )
+        if (isTrackedOnce(step)) recordUncountedAttempt(step)
         settleFollowUps(queued, positive = false)
         onFailure()
         pollInFlight = false
         if (!stopped) scheduleNext()
+    }
+
+    /** Whether [step] is shown by the live view like a planned step although it runs as a
+     * one-shot. */
+    private fun shownLikePlannedStep(step: ObdStepMessage) = step.followUpOf != null || step.runOnce
+
+    /** Whether [runOnceLedger] tracks [step]: a run-once step, or a follow-up of one. */
+    private fun isTrackedOnce(step: ObdStepMessage) = step.runOnce || step.followUpOf?.let { it in runOnceProbeIds } == true
+
+    /** Books an attempt at [step] that ended without a counted result; while the ledger still
+     * allows another one, [step] waits for [requeuePendingRunOnce]. */
+    private fun recordUncountedAttempt(step: ObdStepMessage) {
+        if (runOnceLedger.recordUncountedAttempt(step.signalId)) pendingRunOnce.add(step)
+    }
+
+    /** Reports the one-shot [scheduleNext] handed out that never completed as
+     * [ObdTransportStatusMessage.CANCELLED], with the follow-ups waiting on it. */
+    private fun cancelInFlightOneShot() {
+        val queued = inFlightOneShot ?: return
+        inFlightOneShot = null
+        reportCancelled(queued.step)
+        queued.followUps.forEach(::reportCancelled)
+        if (isTrackedOnce(queued.step)) runOnceLedger.recordUncountedAttempt(queued.step.signalId)
     }
 
     /** Reports every step still waiting in [oneShotQueue] as [ObdTransportStatusMessage.CANCELLED]
@@ -917,5 +1018,13 @@ class CxPoller(
 
         /** Most one-shot reads [scheduleNext] runs back to back while a recurring step is due. */
         const val MAX_ONE_SHOT_RUN = 4
+
+        /** Outcomes of a run-once step that say nothing about the vehicle: the link or the adapter
+         * write failed, or the poller stopped. The step does not count as run. */
+        internal val NOT_COUNTED_AS_RUN = setOf(
+            ObdTransportStatusMessage.DISCONNECTED,
+            ObdTransportStatusMessage.WRITE_FAILED,
+            ObdTransportStatusMessage.CANCELLED,
+        )
     }
 }

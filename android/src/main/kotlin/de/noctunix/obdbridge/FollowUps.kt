@@ -5,16 +5,24 @@ import java.io.ByteArrayOutputStream
 /** Why [steps] cannot be run as a plan or one-shot batch because of its follow-up links, `null`
  * when they are fine: every [ObdStepMessage.followUpOf] must name the `signalId` of a step in
  * [steps] that is not itself a follow-up, which rules out unknown ids, self references and
- * chains. */
+ * chains, and a follow-up cannot be [ObdStepMessage.runOnce]. */
 internal fun followUpProblem(steps: List<ObdStepMessage>): String? {
     val byId = steps.groupBy { it.signalId }
     for (step in steps) {
         val target = step.followUpOf ?: continue
+        if (step.runOnce) return "step ${step.signalId} is both a follow-up and run-once"
         val named = byId[target]
         if (named == null) return "step ${step.signalId} is a follow-up of unknown step $target"
         if (named.any { it.followUpOf != null }) return "step ${step.signalId} is a follow-up of follow-up $target"
     }
     return null
+}
+
+/** [followUpProblem] for a batch of [ObdApi.enqueueOneShot], where [ObdStepMessage.runOnce] is
+ * meaningless since every step already runs exactly once. */
+internal fun oneShotBatchProblem(steps: List<ObdStepMessage>): String? {
+    steps.firstOrNull { it.runOnce }?.let { return "step ${it.signalId} is run-once in a one-shot batch" }
+    return followUpProblem(steps)
 }
 
 /** Whether [responseText] — the adapter's answer to [step]'s command, lines joined with `\n` —
