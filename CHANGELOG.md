@@ -1,3 +1,55 @@
+## 0.10.0
+
+- Recurring reads on one module are kept together, because a module switch
+  costs several BLE round trips and a read one. Which due step is served is
+  decided as before: a due priority step first, then shortest-interval and
+  overdue steps in turn, over all modules. But before the adapter is
+  switched away, further steps of the active module are read along
+  ("riders"): steps that are due, or will be within a tenth of their
+  interval (at most 5 s). Riders are bounded so that they cannot crowd out
+  that order. A visit takes them only up to eight reads; at most seven in a
+  row go ahead of a due step of another module; and they hold that step's
+  turn back by no more than a tenth of its interval (at most 5 s), so a
+  step whose interval is shorter than ten reads is not held back at all. A
+  due priority step is never delayed by riders. A plan on a single module
+  is ordered as before; only the early reads and the start phases below
+  apply to it.
+- The timing meaning of `ObdStepMessage.intervalMs` changed: it is no
+  longer a strict minimum between two reads of a step. A step can be read
+  up to a tenth of its interval (at most 5 s) early, but only right after
+  another recurring read on its module, never on its own. An early read does
+  not bring the following ones forward: the step is due again one interval
+  after the time it was due, so over time it is not read more often than
+  every `intervalMs`, while a single gap can be shorter by that allowance.
+  Its turn can also come later by the same allowance when riders on
+  another module go first.
+- One-shots: a priority one-shot (a host's priority step, a follow-up, a
+  run-once step) and a one-shot for the module already active run after the
+  next recurring read, as before. An ordinary one-shot that needs a module
+  switch used to run after every recurring read; it is now held back while
+  further recurring steps of the active module are being read, for at most
+  eight recurring reads since the last one-shot read. A recurring step is
+  still delayed by at most four one-shot reads.
+- Start phases changed: steps sharing an interval are no longer spread
+  across it one by one but by module. Each module's steps of that interval
+  form chunks of at most eight, in plan order, and a whole chunk starts at
+  the offset its first step had before (`intervalMs * position / count`
+  among the steps of that interval). The first steps of every interval are
+  therefore still due at start, a step whose interval no other step shares
+  is due at start whatever its interval, a module's only step of an
+  interval keeps exactly its former offset, and no step starts later than
+  before; the other steps of a chunk start earlier, together with its first.
+  A plan on a single module opens with at most eight reads per interval
+  back to back, at the plan's read rate, instead of one.
+- Fixed: when an `enqueueOneShot` batch brought a different `setup` for a
+  module id that was the active module at that moment, its reads went out
+  under the former addressing. The new setup is now sent first.
+- Quiet-module backoff, idle-vehicle detection and the rate limit are
+  unchanged. A silent module is still held after three `NO DATA` reads in a
+  row, which can now be consecutive reads of one visit. No Pigeon or wire
+  change; the `ObdStepMessage.intervalMs` documentation describes the new
+  timing.
+
 ## 0.9.0
 
 - `ObdAutoSessionMessage.endCause` (`ObdAutoSessionEndCauseMessage`, `null`

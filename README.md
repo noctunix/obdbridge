@@ -278,10 +278,15 @@ connected-device service. Nothing here has been verified on a device.
 work to the recording that is currently running. Each step in `steps` is
 read exactly once — its `intervalMs` is ignored — using the given or
 already-planned module's setup from `modules`. A queued step runs in any
-idle time and, while recurring steps keep the bus busy, after every
-recurring read; queued steps on the module that read left active follow
-it in FIFO order, so a recurring step is delayed by at most four one-shot
-reads. Every command `modules`' setup and `steps` carry is checked against the caller's `CommandPolicy` and `HardGuard` first,
+idle time and, while recurring steps keep the bus busy, after a recurring
+read; queued steps on the module that is then active follow it in FIFO
+order, so a recurring step is delayed by at most four one-shot reads. One
+kind of queued step can wait longer for its turn: an ordinary
+(non-priority) step that needs a module switch is held back while further
+recurring steps of the active module are being read, for at most eight
+recurring reads since the last one-shot read, because a module switch
+costs several BLE round trips. A priority step, and with it every
+follow-up and run-once step, never waits for that. Every command `modules`' setup and `steps` carry is checked against the caller's `CommandPolicy` and `HardGuard` first,
 exactly like a plan's own commands; a rejected command throws
 `ObdBridgeCommandRejectedException` without calling native at all.
 
