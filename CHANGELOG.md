@@ -1,3 +1,14 @@
+## 0.11.0
+
+- The connection asks Android for a short BLE connection interval
+  (`CONNECTION_PRIORITY_HIGH`) once the notification subscription is set
+  up. Every adapter command is one write and one notification, each
+  waiting for the next connection event, so at the default interval a
+  command spent most of its time waiting for the link. The phone's radio
+  wakes more often for as long as the connection lasts; a peripheral or
+  phone that refuses the request keeps its interval. No Pigeon or wire
+  change.
+
 ## 0.10.0
 
 - Recurring reads on one module are kept together, because a module switch
