@@ -20,6 +20,7 @@ import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import java.util.UUID
 import no.nordicsemi.android.ble.BleManager
+import no.nordicsemi.android.ble.ConnectionPriorityRequest
 import no.nordicsemi.android.ble.WriteRequest
 import no.nordicsemi.android.ble.callback.FailCallback
 import no.nordicsemi.android.ble.observer.ConnectionObserver
@@ -693,9 +694,10 @@ internal class ConnectionAttempt(
  * are actually present and actually usable ([CxServiceCheck]; a mismatch fails
  * `isRequiredServiceSupported`, which the library reports through
  * [ConnectionObserver.onDeviceFailedToConnect] with `REASON_NOT_SUPPORTED`), creates the bond,
- * requests [REQUESTED_MTU], and subscribes to notifications on [CxBleUuids.NOTIFY]. [writeData]
- * exposes the actual write to [CxBleUuids.WRITE]; this class holds no command vocabulary of its
- * own, it only forwards whatever [AndroidCxBleIo.write] gives it.
+ * requests [REQUESTED_MTU] and a short connection interval, and subscribes to notifications on
+ * [CxBleUuids.NOTIFY]. [writeData] exposes the actual write to [CxBleUuids.WRITE]; this class
+ * holds no command vocabulary of its own, it only forwards whatever [AndroidCxBleIo.write]
+ * gives it.
  */
 private class CxGattManager(context: Context) : BleManager(context) {
 
@@ -768,5 +770,9 @@ private class CxGattManager(context: Context) : BleManager(context) {
         enableNotifications(notifyCharacteristic)
             .fail { _, _ -> notificationFailure?.invoke() }
             .enqueue()
+        // Every adapter command is one write and one notification, each waiting for the next
+        // connection event, so the connection interval and not the adapter sets the pace of a
+        // read. A refused request leaves the interval the link already has.
+        requestConnectionPriority(ConnectionPriorityRequest.CONNECTION_PRIORITY_HIGH).enqueue()
     }
 }
