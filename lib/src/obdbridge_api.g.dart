@@ -481,12 +481,14 @@ class ObdModuleMessage {
   /// The [ObdGatedGroupMessage.groupId] of the gated group this module
   /// belongs to, `null` for a module that can always be read. Names a group
   /// of the plan; in an `enqueueOneShot` batch a name the running plan does
-  /// not have leaves the module ungated.
+  /// not have leaves the module ungated, and `null` for a module id of the
+  /// plan keeps what the plan said.
   String? gatedGroupId;
 
   /// The [ObdGatedGroupMessage.groupId] of every gated group a read on this
-  /// module shuts, `null` or empty for none. A module cannot shut the group
-  /// it belongs to.
+  /// module shuts, empty for none. A module cannot shut the group it belongs
+  /// to. `null` means none in a plan; in an `enqueueOneShot` batch it keeps
+  /// what the plan said for that module id.
   List<String>? shutsGatedGroupIds;
 
   List<Object?> _toList() {

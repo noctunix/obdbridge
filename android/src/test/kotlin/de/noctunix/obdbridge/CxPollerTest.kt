@@ -3061,6 +3061,26 @@ class CxPollerTest {
     }
 
     @Test
+    fun aOneShotBatchThatNamesAPlanModuleAgainWithoutItsRolesLeavesThemInPlace() {
+        val run = gatedRun()
+        run.driveUntil(58_500L)
+        val plainShutter = appModule("motor", requestHeader = "7E0", responseHeader = "7E8")
+        val plainTyres = appModule("tyres", requestHeader = "70B", responseHeader = "775")
+        run.poller.enqueueOneShot(
+            listOf(plainShutter, plainTyres),
+            (0 until 40).map { oneShotOn(plainShutter, "scan$it", 0x1000 + it) } + oneShotOn(plainTyres, "slot", 0x18A1),
+        )
+        run.driveUntil(80_000L)
+
+        val tyre = run.issuedAt("2218A0")[1]
+        val slot = run.issuedAt("2218A1").single()
+        assertTrue("the slot read shares the burst of the tyre step, at $slot and $tyre", kotlin.math.abs(slot - tyre) <= 300L)
+        val lastShutting = run.issuedUnder("7E0").last { it < tyre }
+        assertTrue("the one-shots on the shutting module wait like its steps: ${tyre - lastShutting} ms", tyre - lastShutting >= 6_000L)
+        assertEquals(40, run.reads.count { it.first.startsWith("scan") })
+    }
+
+    @Test
     fun theFirstReadOnEachModuleOfABurstGetsTheGroupsTimingAndTheNextOneTheUsualTimingBack() {
         val clock = FakeClock()
         val group = chassis.copy(firstReadSetup = listOf("ATAT0", "ATST7D"))

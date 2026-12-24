@@ -472,7 +472,9 @@ modules for `settleMs`; quiet-module backoff applies to its recurring steps
 as to any other module.
 
 A module of an `enqueueOneShot` batch can name a group of the running plan;
-a name the plan does not have leaves it ungated. `ObdBridge` throws
+a name the plan does not have leaves it ungated. A batch that addresses a
+module of the plan again without stating a role keeps the role the plan
+gave it. `ObdBridge` throws
 `ArgumentError` for a plan whose group ids are not distinct, whose times are
 negative, whose `firstReadSetup` holds anything but `ATAT`/`ATST`, or whose
 modules name unknown groups or shut their own; native refuses the same

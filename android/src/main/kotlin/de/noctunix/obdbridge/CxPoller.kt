@@ -700,10 +700,17 @@ class CxPoller(
         return instants.minOrNull() ?: if (gatedGroups.values.any { it.holdsShutters }) nowMs + GATED_RECHECK_MS else null
     }
 
+    /** [moduleId]'s part in [gatedGroups]. Each of the two roles is taken from
+     * [oneShotModuleOverrides] and, where the module given there does not state it, from
+     * [modules], like [readDeadlineMsFor]: a one-shot batch that addresses a module of the plan
+     * again typically repeats its setup only, and a shutting module read as ungated would end a
+     * burst. */
     private fun gatingOf(moduleId: String): Gating = gatingByModule.getOrPut(moduleId) {
-        val module = moduleFor(moduleId)
-        val member = module?.gatedGroupId?.let { gatedGroups[it] }
-        Gating(member, module?.shutsGatedGroupIds.orEmpty().mapNotNull { gatedGroups[it] }.filter { it !== member })
+        val override = oneShotModuleOverrides[moduleId]
+        val planned = modules[moduleId]
+        val member = (override?.gatedGroupId ?: planned?.gatedGroupId)?.let { gatedGroups[it] }
+        val shuts = (override?.shutsGatedGroupIds ?: planned?.shutsGatedGroupIds).orEmpty()
+        Gating(member, shuts.mapNotNull { gatedGroups[it] }.filter { it !== member })
     }
 
     /** Books a vehicle read on [moduleId] issued at [atMs] with [gatedGroups]: it starts or
