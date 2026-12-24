@@ -762,16 +762,26 @@ void _gatedGroupsGroup() {
 
     test('rejects duplicate group ids and negative times', () {
       expect(
-        () => bridge.startLive(
-          _plan(gatedGroups: [gatedGroup(), gatedGroup()]),
-        ),
+        () =>
+            bridge.startLive(_plan(gatedGroups: [gatedGroup(), gatedGroup()])),
         throwsArgumentError,
       );
       expect(
-        () => bridge.startLive(
-          _plan(gatedGroups: [gatedGroup(recoverMs: -1)]),
-        ),
+        () => bridge.startLive(_plan(gatedGroups: [gatedGroup(recoverMs: -1)])),
         throwsArgumentError,
+      );
+    });
+
+    test('rejects a group that recovers no later than it settles', () {
+      expect(
+        () =>
+            bridge.startLive(_plan(gatedGroups: [gatedGroup(recoverMs: 6000)])),
+        throwsArgumentError,
+      );
+      expect(
+        () =>
+            bridge.startLive(_plan(gatedGroups: [gatedGroup(recoverMs: 6001)])),
+        returnsNormally,
       );
     });
 

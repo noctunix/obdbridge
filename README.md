@@ -450,33 +450,46 @@ ObdPlanMessage(
   Other modules are read on.
 - `settleMs` after the last read on a shutting module the group is open and
   its burst begins: its due steps and queued one-shots are read back to
-  back, ahead of everything else. A one-shot for the group goes ahead of
-  whatever else is queued, and one-shots for a group that is shut do not
-  hold up the ones queued behind them.
+  back, ahead of everything else, the steps before ordinary one-shots. A
+  one-shot for the group goes ahead of whatever else is queued, and
+  one-shots for a group that is shut do not hold up the ones queued behind
+  them. Recurring steps of the group that
+  would come due within `settleMs + recoverMs` are read along, each once:
+  the group cannot be read again any sooner.
 - The burst ends after `maxOpenMs`, when the group has had no work for
   300 ms (time for a host to queue the next batch on the last result), or
   with a read on the group that drew no answer. From then on the group is
-  shut for `recoverMs`, counted again from the first read on a shutting
-  module, and the held modules are read again. Work that is left waits for
-  the next burst.
+  shut for `recoverMs`, and the held modules are read again. If the group
+  answered in the burst, `recoverMs` is counted again from the first read
+  on a shutting module, which is what shuts the group on the vehicle. Work
+  that is left waits for the next burst.
+- After a read without an answer the one-shots still queued for that module
+  come back `cancelled` instead of being tried one per `recoverMs`; the host
+  decides when to queue them again.
+- Within a recording the state of a group outlives a dropped link: the
+  poller of the new connection does not read a group that was shut seconds
+  before.
 - `firstReadSetup` (adapter timing only, `ATAT`/`ATST`) is sent before the
   first read on each module of a burst and taken back before the next: the
   first answer of an ECU behind such a gateway takes longer than the ones
   right after it, and a read cut short counts as unanswered.
 
-What it costs: recurring steps of a shutting module, priority steps
-included, are late by up to `settleMs + maxOpenMs` around a burst, steps of
-other modules by up to `maxOpenMs`. A group whose ECUs do not answer at all
-(asleep) is tried once per `recoverMs`, each try holding the shutting
-modules for `settleMs`; quiet-module backoff applies to its recurring steps
-as to any other module.
+What it costs: reads on a shutting module, priority steps, one-shots and
+follow-ups included, are late by up to `settleMs + maxOpenMs` plus one read
+around a burst, reads on other modules by up to `maxOpenMs` plus one read.
+A group whose ECUs do not answer at all (asleep) is tried once per
+`recoverMs`, each try holding the shutting modules for `settleMs`;
+quiet-module backoff applies to its recurring steps as to any other module.
+`recoverMs` must be longer than `settleMs`, since the shutting modules are
+read in the time between.
 
 A module of an `enqueueOneShot` batch can name a group of the running plan;
 a name the plan does not have leaves it ungated. A batch that addresses a
 module of the plan again without stating a role keeps the role the plan
 gave it. `ObdBridge` throws
 `ArgumentError` for a plan whose group ids are not distinct, whose times are
-negative, whose `firstReadSetup` holds anything but `ATAT`/`ATST`, or whose
+negative, whose `recoverMs` does not exceed `settleMs`, whose
+`firstReadSetup` holds anything but `ATAT`/`ATST`, or whose
 modules name unknown groups or shut their own; native refuses the same
 plans.
 

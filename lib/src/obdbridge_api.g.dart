@@ -550,20 +550,26 @@ class ObdModuleMessage {
 /// request to the first set went unanswered.
 ///
 /// The poller reads the group's modules (those naming it as
-/// [ObdModuleMessage.gatedGroupId]) in bursts. As soon as one of their
-/// recurring steps is due or a one-shot for them is queued, and the group has
-/// recovered, the modules that shut it ([ObdModuleMessage.shutsGatedGroupIds])
-/// are held back. [settleMs] after the last read on one of those the group
-/// is open: its due steps and queued one-shots are read back to back, ahead
-/// of everything else, for at most [maxOpenMs]. The burst also ends when
-/// nothing is left to read for the group, or with a read on it that draws no
-/// answer. After that the group is shut for [recoverMs], counted from the
-/// end of the burst and again from the first read on a module that shuts it,
-/// and those modules are read again.
+/// [ObdModuleMessage.gatedGroupId]) in bursts. While one of their recurring
+/// steps is due or a one-shot for them is queued, the modules that shut the
+/// group ([ObdModuleMessage.shutsGatedGroupIds]) are held back, from
+/// [settleMs] before the group has recovered. [settleMs] after the last read
+/// on one of those the group is open: its due steps and queued one-shots are
+/// read back to back, ahead of everything else, for at most [maxOpenMs]. Its
+/// recurring steps that would come due within [settleMs] + [recoverMs] are
+/// read along, each once, since the group cannot be read again any sooner.
+/// The burst also ends when nothing has been left to read for the group for
+/// 300 ms, or with a read on it that draws no answer; one-shots still queued
+/// for that module are then reported `cancelled`. After that the group is
+/// shut for [recoverMs], counted from the end of the burst and, if it
+/// answered, again from the first read on a module that shuts it, and those
+/// modules are read again.
 ///
-/// Recurring steps of a shutting module are late by up to
-/// [settleMs] + [maxOpenMs] while a burst is prepared and runs, priority
-/// steps included; steps of other modules by up to [maxOpenMs].
+/// Reads on a shutting module, priority steps, one-shots and follow-ups
+/// included, are late by up to [settleMs] + [maxOpenMs] plus one read while
+/// a burst is prepared and runs; reads on other modules by up to
+/// [maxOpenMs] plus one read. Within a recording the state of a group
+/// outlives a dropped link.
 class ObdGatedGroupMessage {
   ObdGatedGroupMessage({
     required this.groupId,
@@ -580,6 +586,8 @@ class ObdGatedGroupMessage {
   int settleMs;
 
   /// How long the group stays unreachable once it was shut, milliseconds.
+  /// Longer than [settleMs]: the modules that shut the group are read in the
+  /// time between.
   int recoverMs;
 
   /// The longest one burst of reads on the group keeps everything else

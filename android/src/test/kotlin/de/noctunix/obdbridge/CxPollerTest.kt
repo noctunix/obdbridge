@@ -1111,9 +1111,9 @@ class CxPollerTest {
         quietModuleBackoffMs: Long = 0L,
         readDurationOf: (String) -> Long? = { null },
         replyOf: (String) -> String? = { null },
-        gatedGroups: List<ObdGatedGroupMessage> = emptyList(),
+        gatedGroups: CxGatedGroups = CxGatedGroups(),
+        val clock: FakeClock = FakeClock(),
     ) {
-        val clock = FakeClock()
         val transport = DelayedTransport(clock, readDurationMs = 100L, readDurationOf = readDurationOf, replyOf = replyOf)
         val reads = mutableListOf<Pair<String, Long>>()
         val exchanges = mutableListOf<CxPollExchange>()
@@ -1884,7 +1884,7 @@ class CxPollerTest {
             monotonicBaseNs = 0L,
             timingDefaults = timingDefaults,
             sink = sink,
-            gatedGroups = gatedGroups,
+            gatedGroups = CxGatedGroups(gatedGroups),
         )
         return poller to transport
     }
@@ -2943,7 +2943,9 @@ class CxPollerTest {
         group: ObdGatedGroupMessage = chassis,
         gatedIntervalMs: Long = 60_000L,
         replyOf: (String) -> String? = { null },
-    ) = EcuRun(listOf(gatedTyres, gatedBrakes, shutter, bystander), gatedGroups = listOf(group), replyOf = replyOf).also {
+        gatedGroups: CxGatedGroups = CxGatedGroups(listOf(group)),
+        clock: FakeClock = FakeClock(),
+    ) = EcuRun(listOf(gatedTyres, gatedBrakes, shutter, bystander), gatedGroups = gatedGroups, replyOf = replyOf, clock = clock).also {
         it.poller.start(
             listOf(
                 stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = gatedIntervalMs),
@@ -3010,7 +3012,7 @@ class CxPollerTest {
             if (acc.isEmpty() || at - acc.last().last() > 1_000L) acc.add(mutableListOf(at)) else acc.last().add(at)
             acc
         }
-        assertEquals("thirty reads of 100 ms fit a burst, the first one shares it with the tyre step", listOf(29, 30, 1), bursts.map { it.size })
+        assertEquals("thirty reads of 100 ms fit a burst, which the tyre step shares when it is due before the next", listOf(29, 29, 2), bursts.map { it.size })
         assertTrue("no burst outlasts its longest time", bursts.all { it.last() - it.first() <= 3_000L })
         assertTrue("every burst waits for the recovery", bursts.zipWithNext().all { (a, b) -> b.first() - a.last() >= 46_000L })
         val speedGaps = run.timesOf("speed").zipWithNext { a, b -> b - a }
@@ -3108,12 +3110,217 @@ class CxPollerTest {
     }
 
     @Test
-    fun aPlanWithoutGatedGroupsIgnoresTheGroupNamesOfItsModules() {
-        val run = EcuRun(listOf(gatedTyres, shutter))
-        run.poller.start(listOf(stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = 1_000L), stepOn(shutter, "speed", 0xF40D, intervalMs = 1_000L)))
-        run.driveUntil(5_000L)
+    fun aPollerThatTakesOverInARecordingKnowsThatTheGroupWasShutSecondsAgo() {
+        val clock = FakeClock()
+        val groups = CxGatedGroups(listOf(chassis))
+        val first = gatedRun(gatedGroups = groups, clock = clock)
+        first.driveUntil(10_000L)
+        val shutAt = first.issuedUnder("7E0").first()
+        first.poller.stop()
 
-        assertTrue(run.timesOf("tyre").size >= 5)
-        assertTrue(run.timesOf("speed").size >= 5)
+        val second = gatedRun(gatedGroups = groups, clock = clock)
+        second.driveUntil(70_000L)
+
+        val tyre = second.issuedAt("2218A0").first()
+        assertTrue("due at once on the new connection, read at $tyre", tyre >= shutAt + 46_000L)
+        val lastShutting = second.issuedUnder("7E0").last { it < tyre }
+        assertTrue("read ${tyre - lastShutting} ms after the last shutting read", tyre - lastShutting >= 6_000L)
+    }
+
+    @Test
+    fun stepsOfTheGroupThatComeDueBeforeItCanBeReadAgainShareTheBurst() {
+        val run = EcuRun(listOf(gatedTyres, gatedBrakes, shutter), gatedGroups = CxGatedGroups(listOf(chassis)))
+        run.poller.start(
+            listOf(
+                stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = 60_000L),
+                stepOn(gatedBrakes, "brake", 0x0300, intervalMs = 60_000L),
+                stepOn(shutter, "speed", 0xF40D, intervalMs = 1_000L),
+            ),
+        )
+        run.driveUntil(300_000L)
+
+        val tyre = run.issuedAt("2218A0")
+        val brake = run.issuedAt("220300")
+        assertEquals("one read per burst: $brake", tyre.size, brake.size)
+        assertTrue("the brake step, due half an interval later, is read with the tyre step", tyre.zip(brake).all { (a, b) -> kotlin.math.abs(a - b) <= 500L })
+        assertTrue("both keep about their interval: $tyre", tyre.size >= 5 && tyre.zipWithNext().all { (a, b) -> b - a <= 60_000L + 6_000L + 500L })
+    }
+
+    @Test
+    fun aStepIsReadAheadOfItsTimeOnlyOncePerBurst() {
+        val run = EcuRun(listOf(gatedTyres, gatedBrakes), gatedGroups = CxGatedGroups(listOf(chassis)))
+        run.poller.start(listOf(stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = 60_000L), stepOn(gatedBrakes, "brake", 0x0300, intervalMs = 10_000L)))
+        run.poller.enqueueOneShot(emptyList(), (0 until 20).map { oneShotOn(gatedTyres, "slot$it", 0x1000 + it) })
+        run.driveUntil(2_500L)
+
+        assertEquals("due at 5 s and read ahead once in a burst of two seconds", 1, run.issuedAt("220300").size)
+    }
+
+    @Test
+    fun anUnansweredGatedReadCancelsTheOneShotsQueuedForItsModuleOnly() {
+        val run = gatedRun(replyOf = { if (it == "220300") "NO DATA" else null })
+        run.driveUntil(50_000L)
+        run.poller.enqueueOneShot(
+            emptyList(),
+            (0 until 4).map { oneShotOn(gatedBrakes, "brake$it", 0x0300 + it) } + oneShotOn(gatedTyres, "slot", 0x18A1),
+        )
+        run.driveUntil(57_000L)
+
+        val brakes = run.exchanges.filter { it.signalId.startsWith("brake") }
+        assertEquals(listOf("brake0", "brake1", "brake2", "brake3"), brakes.map { it.signalId })
+        assertEquals(ObdTransportStatusMessage.OK, brakes[0].transport)
+        assertTrue(brakes.drop(1).all { it.transport == ObdTransportStatusMessage.CANCELLED })
+        assertEquals("only the unanswered read went out", listOf("220300"), run.transport.writes.filter { it.startsWith("2203") })
+        assertTrue("the other module's one-shot stays queued", run.issuedAt("2218A1").isEmpty())
+        run.driveUntil(110_000L)
+        assertEquals(1, run.issuedAt("2218A1").size)
+    }
+
+    @Test
+    fun anAdapterMessageIsNoAnswer() {
+        val run = gatedRun(gatedIntervalMs = 10_000L, replyOf = { if (it == "2218A0") "CAN ERROR" else null })
+        run.driveUntil(60_000L)
+
+        assertEquals("one attempt per recovery time", 2, run.issuedAt("2218A0").size)
+    }
+
+    @Test
+    fun aReadThatShutsAnotherGroupEndsThatGroupsBurst() {
+        val body = ObdGatedGroupMessage(groupId = "body", settleMs = 6_000L, recoverMs = 46_000L, maxOpenMs = 3_000L)
+        val doors = appModule("doors", requestHeader = "74A", responseHeader = "7B4").copy(gatedGroupId = "body")
+        val brakesShuttingBody = gatedBrakes.copy(shutsGatedGroupIds = listOf("body"))
+        val run = EcuRun(listOf(doors, brakesShuttingBody), gatedGroups = CxGatedGroups(listOf(chassis, body)))
+        run.poller.start(listOf(stepOn(doors, "lock", 0x0200, intervalMs = 600_000L)))
+        run.driveUntilReads(1)
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(brakesShuttingBody, "brake", 0x0300)))
+        run.driveUntilReads(2)
+        val shutAt = run.issuedAt("220300").single()
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(doors, "handle", 0x0201)))
+        run.driveUntil(60_000L)
+
+        assertTrue("the body group was still lingering when the brake read went out", shutAt <= 100L + CxPoller.BURST_LINGER_MS)
+        assertTrue("its next read waits for the recovery", run.issuedAt("220201").single() >= shutAt + 46_000L)
+    }
+
+    /** An adapter in front of a gateway that keeps the ECUs with the request headers [gated]
+     * silent for 5.5 s after the start of every read under one of [shutting], and for 46 s
+     * after a read on them it left unanswered and after the first shutting read that follows
+     * an answered one. The first read on each gated ECU since the gate opened takes 400 ms
+     * and is lost unless the adapter was last told `ATST7D`. Every read takes 100 ms
+     * otherwise. */
+    private class GatewayTransport(private val clock: FakeClock, private val gated: Set<String>, private val shutting: Set<String>) : CxCommandTransport {
+        lateinit var session: CxCommandSession
+
+        /** Every read on a gated ECU: command, time written, whether it was answered. */
+        val gatedReads = mutableListOf<Triple<String, Long, Boolean>>()
+        val shuttingReadsAt = mutableListOf<Long>()
+        private var header: String? = null
+        private var patient = false
+        private var lastShuttingAt: Long? = null
+        private var shutUntil = 0L
+        private var answeredSinceShut = false
+        private val awake = mutableSetOf<String>()
+
+        override fun write(bytes: ByteArray): Boolean {
+            val command = String(bytes, Charsets.US_ASCII).removeSuffix("\r")
+            if (!command.startsWith("22")) {
+                if (command.startsWith("ATSH")) header = command.removePrefix("ATSH")
+                if (command.startsWith("ATST")) patient = command == "ATST7D"
+                session.onNotification("OK\r>".toByteArray())
+                return true
+            }
+            val now = clock.now()
+            val ecu = header.orEmpty()
+            var reply = "62${command.drop(2)}00"
+            var durationMs = 100L
+            if (ecu in shutting) {
+                shuttingReadsAt.add(now)
+                lastShuttingAt = now
+                awake.clear()
+                if (answeredSinceShut) {
+                    answeredSinceShut = false
+                    shutUntil = now + 46_000L
+                }
+            } else if (ecu in gated) {
+                val first = ecu !in awake
+                val settled = lastShuttingAt?.let { now - it >= 5_500L } ?: true
+                val answered = settled && now >= shutUntil && (!first || patient)
+                if (answered) {
+                    answeredSinceShut = true
+                    awake.add(ecu)
+                    if (first) durationMs = 400L
+                } else {
+                    reply = "NO DATA"
+                    answeredSinceShut = false
+                    shutUntil = now + 46_000L
+                    awake.clear()
+                }
+                gatedReads.add(Triple(command, now, answered))
+            }
+            clock.schedule(durationMs) { session.onNotification("$reply\r>".toByteArray()) }
+            return true
+        }
+    }
+
+    /** Ten minutes of a busy plan against a [GatewayTransport]: gated steps and one-shots on
+     * three ECUs next to steps and one-shots on two shutting ECUs and a bystander. Returns the
+     * transport and every completed read. */
+    private fun busyPlanBehindAGateway(maxReadsPerSecond: Int): Pair<GatewayTransport, List<Pair<String, Long>>> {
+        val clock = FakeClock()
+        val steering = appModule("steering", requestHeader = "712", responseHeader = "77C").copy(gatedGroupId = "chassis")
+        val shutter2 = appModule("motor2", requestHeader = "7E1", responseHeader = "7E9").copy(shutsGatedGroupIds = listOf("chassis"))
+        val transport = GatewayTransport(clock, gated = setOf("70B", "713", "712"), shutting = setOf("7E0", "7E1"))
+        val session = CxCommandSession(transport, clock)
+        transport.session = session
+        val reads = mutableListOf<Pair<String, Long>>()
+        val poller = CxPoller(
+            session = session,
+            clock = clock,
+            modules = listOf(gatedTyres, gatedBrakes, steering, shutter, shutter2, bystander).associateBy { it.moduleId },
+            deadlineMs = 2000L,
+            setupDeadlineMs = 2000L,
+            maxReadsPerSecond = maxReadsPerSecond,
+            monotonicBaseNs = 0L,
+            timingDefaults = CxPoller.timingAfterInit(listOf("ATZ", "ATST19")),
+            sink = { reads.add(it.signalId to clock.now()) },
+            gatedGroups = CxGatedGroups(listOf(chassis.copy(firstReadSetup = listOf("ATAT0", "ATST7D")))),
+        )
+        poller.start(
+            listOf(
+                stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = 60_000L),
+                stepOn(gatedBrakes, "pressure", 0x0300, intervalMs = 45_000L),
+                stepOn(shutter, "speed", 0xF40D, intervalMs = 1_000L, priority = true),
+                stepOn(shutter2, "odometer", 0xF4A6, intervalMs = 5_000L),
+                stepOn(bystander, "energy", 0x2AB8, intervalMs = 1_000L),
+            ),
+        )
+        poller.enqueueOneShot(
+            emptyList(),
+            (0 until 80).map { oneShotOn(gatedBrakes, "brake$it", 0x1000 + it) } +
+                (0 until 40).map { oneShotOn(steering, "steer$it", 0x2000 + it) } +
+                (0 until 60).map { oneShotOn(shutter2, "motor$it", 0x3000 + it) } +
+                (0 until 100).map { oneShotOn(bystander, "scan$it", 0x4000 + it) },
+        )
+        drive(clock, maxSteps = 1_000_000, until = { clock.now() >= 600_000L })
+        poller.stop()
+        return transport to reads
+    }
+
+    @Test
+    fun aBusyPlanNeverReadsAGatedEcuTheGatewayWouldNotAnswer() {
+        for (maxReadsPerSecond in listOf(10, 3)) {
+            val (transport, reads) = busyPlanBehindAGateway(maxReadsPerSecond)
+            val label = "at $maxReadsPerSecond reads per second"
+
+            val unanswered = transport.gatedReads.filterNot { it.third }
+            assertTrue("$label: the gateway left unanswered $unanswered", unanswered.isEmpty())
+            for (prefix in listOf("brake" to 80, "steer" to 40, "motor" to 60, "scan" to 100)) {
+                assertEquals("$label: ${prefix.first} one-shots read", prefix.second, reads.count { it.first.startsWith(prefix.first) })
+            }
+            assertTrue("$label: the tyre step is read about once a minute", reads.count { it.first == "tyre" } >= 8)
+            assertTrue("$label: so is the brake step", reads.count { it.first == "pressure" } >= 8)
+            val longestHold = transport.shuttingReadsAt.zipWithNext { a, b -> b - a }.max()
+            assertTrue("$label: the shutting ECUs wait for settling and one burst at most, $longestHold ms", longestHold <= 6_000L + 3_000L + 1_500L)
+        }
     }
 }

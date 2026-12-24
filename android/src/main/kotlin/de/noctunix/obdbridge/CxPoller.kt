@@ -111,7 +111,9 @@ private class AdapterSetupTracker {
  *
  * A step with [ObdStepMessage.followUpOf] is never scheduled itself: when the step it names
  * completes with a positive reply ([isPositiveReply]), it is queued as a priority one-shot, which
- * is how an ECU that answers only briefly after a probe gets its further reads within seconds.
+ * is how an ECU that answers only briefly after a probe gets its further reads within seconds
+ * (a follow-up on a module that shuts a gated group waits like every read on it, see
+ * [scheduleNext]).
  * A step with [ObdStepMessage.runOnce] is not a recurring entry either: [start] queues it once
  * as a priority one-shot, unless [runOnceLedger] says it was dealt with already. An attempt that
  * ends in a link-level outcome ([NOT_COUNTED_AS_RUN]) keeps it pending on this poller, queued again
@@ -186,8 +188,9 @@ class CxPoller(
      * steps; the recording hands the same ledger to every poller it starts, which is what makes
      * such a step run once per recording rather than once per connection. */
     private val runOnceLedger: CxRunOnceLedger = CxRunOnceLedger(),
-    /** The plan's [ObdPlanMessage.gatedGroups], see [scheduleNext]. */
-    gatedGroups: List<ObdGatedGroupMessage> = emptyList(),
+    /** The plan's [ObdPlanMessage.gatedGroups] with what is known about them, see
+     * [scheduleNext]; the recording hands the same instance to every poller it starts. */
+    gatedGroups: CxGatedGroups = CxGatedGroups(),
 ) {
     /** [lastRunAtMs] (`-1` until the first run) breaks ties in [scheduleNext] between two due
      * entries whose interval and deadline come out equal, in favour of the one that ran longest
@@ -290,7 +293,8 @@ class CxPoller(
     private var activeModuleSetup: List<String>? = null
     private val adapterSetup = AdapterSetupTracker()
 
-    private val gatedGroups: Map<String, GatedGroupState> = gatedGroups.associate { it.groupId to GatedGroupState(it) }
+    private val gatedGroupsOfRecording = gatedGroups
+    private val gatedGroups: Map<String, GatedGroupState> = gatedGroups.states
 
     /** What [gatedGroups] mean for a module: the group it belongs to and the groups a read on it
      * shuts. */
@@ -340,6 +344,7 @@ class CxPoller(
      * would if every step had its own position's offset. */
     fun start(allSteps: List<ObdStepMessage>) {
         forgetAdapterState()
+        gatedGroupsOfRecording.onPollerStart()
         overdueSlotNext = false
         ridersSinceLeader = 0
         recurringSinceOneShot = 0
@@ -560,17 +565,22 @@ class CxPoller(
      * shut the group have not been read for [ObdGatedGroupMessage.settleMs], and not at all for
      * [ObdGatedGroupMessage.recoverMs] after the group was shut. All of the above therefore
      * only sees the entries and queued one-shots [gatedOut] lets through. A group has work
-     * while one of its entries is due or a one-shot for it is queued. With work, and from
-     * `settleMs` before the group has recovered, the modules that shut it are held back; other
-     * modules are read on. Once the group is open, its burst has every slot: only its own
-     * entries and one-shots are read, a queued one-shot of the group ahead of whatever else is
-     * queued. The burst ends when it has lasted [ObdGatedGroupMessage.maxOpenMs], when the
-     * group has had no work for [BURST_LINGER_MS] (long enough for a host to queue the next
-     * batch on the last result), or with a read on the group that drew no answer. Then the
-     * recovery time starts, the held modules are read again, and the first read on one of them
-     * starts the recovery time anew: that read is what shuts the group on the vehicle. The
-     * first read on each module of a burst is preceded by
-     * [ObdGatedGroupMessage.firstReadSetup]. */
+     * while one of its entries [isDue] or a one-shot for it is queued. With work, and from
+     * `settleMs` before the group has recovered, the modules that shut it are held back, their
+     * priority entries, one-shots and follow-ups included; other modules are read on. Once the
+     * group is open, its burst has every slot: only its own entries and one-shots are read, a
+     * queued one-shot of the group ahead of whatever else is queued, its entries ahead of its
+     * ordinary one-shots, and its entries up to settle plus recovery time before they are due,
+     * each once: the group cannot be read again any sooner. The burst ends when it has lasted [ObdGatedGroupMessage.maxOpenMs] (a read
+     * in flight completes), when the group has had no work for [BURST_LINGER_MS] (long enough
+     * for a host to queue the next batch on the last result), or with a read on the group that
+     * drew no answer, which also cancels the one-shots queued for that module. Then the
+     * recovery time starts and the held modules are read again. If the group answered in the
+     * burst, the first read on one of them starts the recovery time anew: that read is what
+     * shuts the group on the vehicle. Of several groups with work one in a burst goes first,
+     * and a read that shuts a group ends its burst. The first read on each module of a burst
+     * is preceded by [ObdGatedGroupMessage.firstReadSetup]. What is known about a group
+     * outlives the poller, see [CxGatedGroups]. */
     private fun scheduleNext() {
         if (stopped || pollInFlight) return
         val earliestAllowedMs = lastIssuedAtMs?.let { it + minGlobalIntervalMs } ?: 0L
@@ -578,7 +588,7 @@ class CxPoller(
         val slotAtMs = maxOf(now, earliestAllowedMs)
         val bursting = updateGatedGroups(now, slotAtMs)
         fun heldUntilMs(entry: Entry) = moduleQuietUntilMs[entry.step.moduleId] ?: 0L
-        val due = entries.filter { maxOf(it.nextDueAtMs, heldUntilMs(it)) <= slotAtMs && !gatedOut(it.step.moduleId, bursting) }
+        val due = entries.filter { isDue(it, slotAtMs) && !gatedOut(it.step.moduleId, bursting) }
         if (due.all { it.step.priority }) ridersSinceLeader = 0
         val pick = leader(due, slotAtMs).let { leader ->
             val ridesFirst = leader == null || (leader.rule != PickRule.PRIORITY && leader.entry.step.moduleId != activeModuleId)
@@ -596,7 +606,9 @@ class CxPoller(
             val sameModuleRun = oneShotsSinceRecurring < MAX_ONE_SHOT_RUN && headOnActiveModule
             val heldForRun = head != null && !head.priority && !headOnActiveModule &&
                 recurringSinceOneShot < MAX_RECURRING_RUN && pick != null && continuesRun(pick.entry)
-            if (queuedHead != null && (pick == null || sameModuleRun || (oneShotsSinceRecurring == 0 && !heldForRun))) {
+            // A burst is short: its entries are not left behind a backlog of one-shots.
+            val entryFirst = bursting != null && pick != null && head != null && !head.priority
+            if (queuedHead != null && !entryFirst && (pick == null || sameModuleRun || (oneShotsSinceRecurring == 0 && !heldForRun))) {
                 scheduledTask = null
                 pollInFlight = true
                 oneShotsSinceRecurring = minOf(oneShotsSinceRecurring + 1, MAX_ONE_SHOT_RUN)
@@ -636,7 +648,7 @@ class CxPoller(
         recurringRun.clear()
         // An entry that is due but gated out waits for its group, not for its own schedule.
         val entryWakeAtMs = entries
-            .filter { maxOf(it.nextDueAtMs, heldUntilMs(it)) > slotAtMs || !gatedOut(it.step.moduleId, bursting) }
+            .filter { !isDue(it, slotAtMs) || !gatedOut(it.step.moduleId, bursting) }
             .minOfOrNull { maxOf(it.nextDueAtMs, earliestAllowedMs, heldUntilMs(it)) }
         val wakeAtMs = listOfNotNull(entryWakeAtMs, gatedGroupWakeMs(now, slotAtMs)).minOrNull() ?: return
         scheduledTask = clock.schedule((wakeAtMs - now).coerceAtLeast(0L)) { scheduleNext() }
@@ -646,30 +658,43 @@ class CxPoller(
      * returns the group whose burst that slot belongs to; `null` if no group is open with work.
      * See [scheduleNext]. */
     private fun updateGatedGroups(nowMs: Long, atMs: Long): GatedGroupState? {
-        var bursting: GatedGroupState? = null
+        var continuing: GatedGroupState? = null
+        var opening: GatedGroupState? = null
         for (group in gatedGroups.values) {
-            val work = hasWork(group, atMs)
             val startedAtMs = group.burstStartedAtMs
             if (startedAtMs != null) {
                 val spent = nowMs - startedAtMs >= group.config.maxOpenMs
-                val idle = !work && nowMs - group.lastReadEndedAtMs >= BURST_LINGER_MS
+                val idle = !hasWork(group, atMs) && nowMs - group.lastReadEndedAtMs >= BURST_LINGER_MS
                 if (spent || idle) group.shut(nowMs)
             }
+            val work = hasWork(group, atMs)
             val inBurst = group.burstStartedAtMs != null
             group.holdsShutters = inBurst || (work && atMs >= group.recoveredAtMs - group.config.settleMs)
-            if (bursting == null && work && (inBurst || atMs >= group.opensAtMs)) bursting = group
+            if (!work) continue
+            if (inBurst) continuing = continuing ?: group else if (atMs >= group.opensAtMs) opening = opening ?: group
         }
-        return bursting
+        return continuing ?: opening
     }
 
-    /** Whether something waits to be read on [group] at [atMs]: a queued one-shot, or an entry
-     * that is due and not held back as a quiet module. */
+    /** Whether [entry] may be read at [atMs] as far as its own schedule and the quiet-module
+     * hold go. In the burst of its gated group it is also due [GatedGroupState.lookAheadMs]
+     * before its time, once per burst: the group cannot be read again any sooner, and steps
+     * that come due one after the other would otherwise each wait for a burst of their own. */
+    private fun isDue(entry: Entry, atMs: Long): Boolean {
+        if ((moduleQuietUntilMs[entry.step.moduleId] ?: 0L) > atMs) return false
+        if (entry.nextDueAtMs <= atMs) return true
+        if (gatedGroups.isEmpty()) return false
+        val group = gatingOf(entry.step.moduleId).member ?: return false
+        return group.burstStartedAtMs != null &&
+            entry.step.signalId !in group.stepsRead &&
+            entry.nextDueAtMs - group.lookAheadMs <= atMs
+    }
+
+    /** Whether something waits to be read on [group] at [atMs]: a queued one-shot or an entry
+     * that [isDue]. */
     private fun hasWork(group: GatedGroupState, atMs: Long): Boolean =
         oneShotQueue.any { gatingOf(it.step.moduleId).member === group } ||
-            entries.any {
-                gatingOf(it.step.moduleId).member === group &&
-                    maxOf(it.nextDueAtMs, moduleQuietUntilMs[it.step.moduleId] ?: 0L) <= atMs
-            }
+            entries.any { gatingOf(it.step.moduleId).member === group && isDue(it, atMs) }
 
     /** Whether a read on [moduleId] has to wait because of [gatedGroups], [bursting] being what
      * [updateGatedGroups] returned for the slot: another group's burst has the slot, the
@@ -716,31 +741,46 @@ class CxPoller(
     /** Books a vehicle read on [moduleId] issued at [atMs] with [gatedGroups]: it starts or
      * continues the burst of the module's own group, and it shuts every group the module
      * shuts, for the whole recovery time if that group was answered since it was last shut. */
-    private fun noteReadIssued(moduleId: String, atMs: Long) {
+    private fun noteReadIssued(step: ObdStepMessage, atMs: Long, recurring: Boolean) {
         if (gatedGroups.isEmpty()) return
-        val gating = gatingOf(moduleId)
+        val gating = gatingOf(step.moduleId)
         for (group in gating.shuts) {
             group.lastShuttingReadAtMs = atMs
-            if (group.answeredSinceShut) {
+            // Only a member of another group's burst can be read while this group is in one.
+            if (group.answeredSinceShut || group.burstStartedAtMs != null) {
                 group.answeredSinceShut = false
-                group.recoveredAtMs = maxOf(group.recoveredAtMs, atMs + group.config.recoverMs)
+                group.shut(atMs)
             }
         }
         gating.member?.let { group ->
             if (group.burstStartedAtMs == null) group.burstStartedAtMs = atMs
-            group.modulesRead.add(moduleId)
+            group.modulesRead.add(step.moduleId)
+            if (recurring) group.stepsRead.add(step.signalId)
         }
     }
 
     /** Books the outcome of a vehicle read on [moduleId] with its gated group: an answer keeps
-     * the burst going, anything else shuts the group. */
+     * the burst going, anything else shuts the group. The one-shots still queued for that
+     * module are then reported [ObdTransportStatusMessage.CANCELLED], with their follow-ups:
+     * each would otherwise be tried on its own, one per recovery time, against an ECU that
+     * most likely is not there to answer. */
     private fun noteReadCompleted(moduleId: String, answered: Boolean) {
         if (gatedGroups.isEmpty()) return
         val group = gatingOf(moduleId).member ?: return
         val now = clock.now()
         group.lastReadEndedAtMs = now
         group.answeredSinceShut = answered
-        if (!answered) group.shut(now)
+        if (answered) return
+        group.shut(now)
+        val (dropped, kept) = oneShotQueue.partition { it.step.moduleId == moduleId }
+        if (dropped.isEmpty()) return
+        oneShotQueue.clear()
+        oneShotQueue.addAll(kept)
+        for (queued in dropped) {
+            reportCancelled(queued.step)
+            queued.followUps.forEach(::reportCancelled)
+            if (isTrackedOnce(queued.step)) recordUncountedAttempt(queued.step)
+        }
     }
 
     /** The entry of [due] that is served next when only what is due counts, whichever module it
@@ -858,9 +898,13 @@ class CxPoller(
      * else its own `ATAT`/`ATST` commands, else [timingDefaults]. */
     private fun wantedTiming(module: ObdModuleMessage): List<String> {
         if (!timingManaged) return emptyList()
+        val ownTiming = module.setup.filter(::isAdapterTimingCommand)
         val group = if (gatedGroups.isEmpty()) null else gatingOf(module.moduleId).member
-        if (group != null && group.firstReadTiming.isNotEmpty() && module.moduleId !in group.modulesRead) return group.firstReadTiming
-        return module.setup.filter(::isAdapterTimingCommand).ifEmpty { timingDefaults }
+        if (group == null || group.firstReadTiming.isEmpty()) return ownTiming.ifEmpty { timingDefaults }
+        if (module.moduleId !in group.modulesRead) return group.firstReadTiming
+        // Taking the first-read timing back has to reset what the module itself leaves alone.
+        val families = ownTiming.map(::timingFamily)
+        return timingDefaults.filterNot { timingFamily(it) in families } + ownTiming
     }
 
     /** Whether [module], in a gated group with first-read timing, needs other timing than the
@@ -937,7 +981,7 @@ class CxPoller(
         val issuedAtMs = clock.now()
         lastIssuedAtMs = issuedAtMs
         entry.lastRunAtMs = issuedAtMs
-        noteReadIssued(entry.step.moduleId, issuedAtMs)
+        noteReadIssued(entry.step, issuedAtMs, recurring = true)
         session.execute(entry.step.command, readDeadlineMsFor(entry.step.moduleId)) { result ->
             if (stopped) return@execute
             lastReadDurationMs = clock.now() - issuedAtMs
@@ -1056,7 +1100,7 @@ class CxPoller(
         val startNanos = SystemClock.elapsedRealtimeNanos()
         val issuedAtMs = clock.now()
         lastIssuedAtMs = issuedAtMs
-        noteReadIssued(step.moduleId, issuedAtMs)
+        noteReadIssued(step, issuedAtMs, recurring = false)
         session.execute(step.command, readDeadlineMsFor(step.moduleId)) { result ->
             if (stopped) return@execute
             lastReadDurationMs = clock.now() - issuedAtMs
@@ -1309,9 +1353,15 @@ class CxPoller(
 
         private fun setsOwnTiming(module: ObdModuleMessage) = module.setup.any(::isAdapterTimingCommand)
 
-        /** Whether a completed read drew anything from an ECU, be it a negative response. */
+        /** `ATAT` or `ATST`, whichever the timing command [command] is. */
+        private fun timingFamily(command: String) = normalized(command).take(4)
+
+        /** Whether a completed read drew anything from an ECU, be it a negative response: a
+         * line of hex frame bytes, which no adapter message (`NO DATA`, `CAN ERROR`, `?`) is. */
         private fun isAnswer(transport: ObdTransportStatusMessage, responseText: String?) =
-            transport == ObdTransportStatusMessage.OK && responseText != "NO DATA"
+            transport == ObdTransportStatusMessage.OK &&
+                responseText.orEmpty().lineSequence().map { line -> line.filterNot { it.isWhitespace() } }
+                    .any { line -> line.length >= 4 && line.all { it in '0'..'9' || it in 'A'..'F' || it in 'a'..'f' } }
 
         /** How long a burst on a gated group outlasts its work, see [scheduleNext]. */
         const val BURST_LINGER_MS = 300L

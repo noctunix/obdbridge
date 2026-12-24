@@ -441,7 +441,7 @@ internal constructor(
                 lastQueryAtMsProvider = { current.lastLiveStateQueryAtMs },
                 onOrphaned = { onPollerOrphaned(current) },
                 timingDefaults = CxPoller.timingAfterInit(plan.init),
-                gatedGroups = plan.gatedGroups.orEmpty(),
+                gatedGroups = CxGatedGroups(plan.gatedGroups.orEmpty()),
             )
             current.poller = poller
             current.startingLive = false

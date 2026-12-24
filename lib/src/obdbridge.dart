@@ -83,7 +83,8 @@ class ObdBridge {
   /// [ObdStepMessage.followUpOf] does not name a step of [plan] that is not
   /// itself a follow-up, a follow-up is also [ObdStepMessage.runOnce], or
   /// the plan's gated groups are inconsistent: ids not distinct, a negative
-  /// time, an [ObdGatedGroupMessage.firstReadSetup] command other than
+  /// time, a recovery time not longer than the settle time, an
+  /// [ObdGatedGroupMessage.firstReadSetup] command other than
   /// `ATAT`/`ATST`, or a module naming a group the plan does not have or
   /// shutting the group it belongs to.
   Future<bool> startLive(ObdPlanMessage plan) {
@@ -203,7 +204,8 @@ class ObdBridge {
   }
 
   /// Throws [ArgumentError] unless [groups] have distinct ids, no negative
-  /// time and only `ATAT`/`ATST` commands as
+  /// time, a recovery time longer than the settle time and only
+  /// `ATAT`/`ATST` commands as
   /// [ObdGatedGroupMessage.firstReadSetup], and every module of [modules]
   /// names only groups of [groups] and does not shut the one it belongs to.
   void _checkGatedGroups(
@@ -224,6 +226,13 @@ class ObdBridge {
           group.groupId,
           'gatedGroups',
           'a gated group has a negative time',
+        );
+      }
+      if (group.recoverMs <= group.settleMs) {
+        throw ArgumentError.value(
+          group.groupId,
+          'gatedGroups',
+          'a gated group must recover later than it settles',
         );
       }
       for (final command in group.firstReadSetup ?? const <String>[]) {

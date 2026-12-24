@@ -74,6 +74,10 @@ class CxRecordingService : Service() {
     /** Shared by every poller this recording starts, so a reconnect does not repeat run-once
      * steps; emptied when a recording begins. */
     internal val runOnceLedger = CxRunOnceLedger()
+
+    /** Where the plan's gated groups stand, shared by every poller this recording starts; made
+     * anew when a recording begins. */
+    private var gatedGroups = CxGatedGroups()
     private var request: ObdStartRecordingRequest? = null
     private var adapterHandle: String? = null
     private var reconnectAttempts = 0
@@ -359,6 +363,7 @@ class CxRecordingService : Service() {
 
         request = startRequest
         runOnceLedger.clear()
+        gatedGroups = CxGatedGroups(startRequest.plan.gatedGroups.orEmpty())
         writer = bufferWriter
         sessionId = startRequest.sessionId
         adapterHandle = obd.currentAdapterHandle()
@@ -428,7 +433,7 @@ class CxRecordingService : Service() {
             quietModuleBackoffMs = plan.limits.quietModuleBackoffMs,
             timingDefaults = CxPoller.timingAfterInit(plan.init),
             runOnceLedger = runOnceLedger,
-            gatedGroups = plan.gatedGroups.orEmpty(),
+            gatedGroups = gatedGroups,
             onConsecutiveFailuresExceeded = { stopped -> onConsecutiveFailuresExceeded(obd, stopped) },
             onIdleVehicleDetected = {
                 endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE)

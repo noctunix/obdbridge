@@ -53,6 +53,12 @@ class GatedGroupsTest {
     }
 
     @Test
+    fun aGroupMustRecoverLaterThanItSettles() {
+        assertTrue(planProblem(plan(listOf(group(recoverMs = 6_000L)), module("m1")))!!.contains("recovers no later"))
+        assertNull(planProblem(plan(listOf(group(recoverMs = 6_001L)), module("m1"))))
+    }
+
+    @Test
     fun firstReadSetupTakesNothingButAdapterTiming() {
         assertTrue(planProblem(plan(listOf(group(firstReadSetup = listOf("ATST7D", "ATSH713"))), module("m1")))!!.contains("ATSH713"))
     }
