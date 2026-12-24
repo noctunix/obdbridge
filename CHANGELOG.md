@@ -1,3 +1,25 @@
+## 0.12.0
+
+- Gated groups: a plan can name modules the vehicle only admits while other
+  modules are left alone (`ObdPlanMessage.gatedGroups`,
+  `ObdModuleMessage.gatedGroupId`, `ObdModuleMessage.shutsGatedGroupIds`).
+  The poller then reads such a group in bursts: it holds the modules that
+  shut it back for `settleMs`, reads the group's due steps and queued
+  one-shots back to back for at most `maxOpenMs`, the steps first, and
+  leaves it alone for `recoverMs` afterwards. Steps of the group that would
+  come due before it can be read again are read along. An unanswered read
+  on the group ends the burst, and the one-shots still queued for that
+  module come back `cancelled`. `firstReadSetup` gives the first read on
+  each module of a burst its own adapter timing. Within a recording the
+  state of a group outlives a dropped link. See the README section on
+  modules the vehicle admits only while others are left alone.
+- A queued one-shot whose module is held back because of a gated group no
+  longer blocks the queue: the first one-shot that may run is taken. A plan
+  without gated groups runs exactly as before.
+- Pigeon change: `ObdGatedGroupMessage` is new, `ObdModuleMessage` and
+  `ObdPlanMessage` gain optional fields. A stored auto-recording request
+  written by an older version loads unchanged.
+
 ## 0.11.0
 
 - The connection asks Android for a short BLE connection interval
