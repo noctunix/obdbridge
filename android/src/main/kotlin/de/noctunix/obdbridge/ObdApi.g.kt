@@ -598,7 +598,20 @@ data class ObdModuleMessage (
    * minutes would mostly miss. The idle-vehicle stop still counts its NO
    * DATA answers.
    */
-  val exemptFromQuietBackoff: Boolean
+  val exemptFromQuietBackoff: Boolean,
+  /**
+   * The [ObdGatedGroupMessage.groupId] of the gated group this module
+   * belongs to, `null` for a module that can always be read. Names a group
+   * of the plan; in an `enqueueOneShot` batch a name the running plan does
+   * not have leaves the module ungated.
+   */
+  val gatedGroupId: String? = null,
+  /**
+   * The [ObdGatedGroupMessage.groupId] of every gated group a read on this
+   * module shuts, `null` or empty for none. A module cannot shut the group
+   * it belongs to.
+   */
+  val shutsGatedGroupIds: List<String>? = null
 )
  {
   companion object {
@@ -608,7 +621,9 @@ data class ObdModuleMessage (
       val setup = pigeonVar_list[2] as List<String>
       val readDeadlineMs = pigeonVar_list[3] as Long?
       val exemptFromQuietBackoff = pigeonVar_list[4] as Boolean
-      return ObdModuleMessage(moduleId, protocol, setup, readDeadlineMs, exemptFromQuietBackoff)
+      val gatedGroupId = pigeonVar_list[5] as String?
+      val shutsGatedGroupIds = pigeonVar_list[6] as List<String>?
+      return ObdModuleMessage(moduleId, protocol, setup, readDeadlineMs, exemptFromQuietBackoff, gatedGroupId, shutsGatedGroupIds)
     }
   }
   fun toList(): List<Any?> {
@@ -618,6 +633,8 @@ data class ObdModuleMessage (
       setup,
       readDeadlineMs,
       exemptFromQuietBackoff,
+      gatedGroupId,
+      shutsGatedGroupIds,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -628,7 +645,7 @@ data class ObdModuleMessage (
       return true
     }
     val other = other as ObdModuleMessage
-    return ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.protocol, other.protocol) && ObdApiPigeonUtils.deepEquals(this.setup, other.setup) && ObdApiPigeonUtils.deepEquals(this.readDeadlineMs, other.readDeadlineMs) && ObdApiPigeonUtils.deepEquals(this.exemptFromQuietBackoff, other.exemptFromQuietBackoff)
+    return ObdApiPigeonUtils.deepEquals(this.moduleId, other.moduleId) && ObdApiPigeonUtils.deepEquals(this.protocol, other.protocol) && ObdApiPigeonUtils.deepEquals(this.setup, other.setup) && ObdApiPigeonUtils.deepEquals(this.readDeadlineMs, other.readDeadlineMs) && ObdApiPigeonUtils.deepEquals(this.exemptFromQuietBackoff, other.exemptFromQuietBackoff) && ObdApiPigeonUtils.deepEquals(this.gatedGroupId, other.gatedGroupId) && ObdApiPigeonUtils.deepEquals(this.shutsGatedGroupIds, other.shutsGatedGroupIds)
   }
 
   override fun hashCode(): Int {
@@ -638,6 +655,98 @@ data class ObdModuleMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.setup)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.readDeadlineMs)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.exemptFromQuietBackoff)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.gatedGroupId)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.shutsGatedGroupIds)
+    return result
+  }
+}
+
+/**
+ * Modules the vehicle lets a tester reach only while certain other modules
+ * are left alone. Observed on a gateway that drops requests to one set of
+ * ECUs for some seconds after every request to another set, and for much
+ * longer once such a request arrived while the first set was in use or a
+ * request to the first set went unanswered.
+ *
+ * The poller reads the group's modules (those naming it as
+ * [ObdModuleMessage.gatedGroupId]) in bursts. As soon as one of their
+ * recurring steps is due or a one-shot for them is queued, and the group has
+ * recovered, the modules that shut it ([ObdModuleMessage.shutsGatedGroupIds])
+ * are held back. [settleMs] after the last read on one of those the group
+ * is open: its due steps and queued one-shots are read back to back, ahead
+ * of everything else, for at most [maxOpenMs]. The burst also ends when
+ * nothing is left to read for the group, or with a read on it that draws no
+ * answer. After that the group is shut for [recoverMs], counted from the
+ * end of the burst and again from the first read on a module that shuts it,
+ * and those modules are read again.
+ *
+ * Recurring steps of a shutting module are late by up to
+ * [settleMs] + [maxOpenMs] while a burst is prepared and runs, priority
+ * steps included; steps of other modules by up to [maxOpenMs].
+ *
+ * Generated class from Pigeon that represents data sent in messages.
+ */
+data class ObdGatedGroupMessage (
+  val groupId: String,
+  /**
+   * How long after the start of the last read on a module that shuts the
+   * group its own modules answer again, milliseconds.
+   */
+  val settleMs: Long,
+  /** How long the group stays unreachable once it was shut, milliseconds. */
+  val recoverMs: Long,
+  /**
+   * The longest one burst of reads on the group keeps everything else
+   * waiting, milliseconds, counted from its first read.
+   */
+  val maxOpenMs: Long,
+  /**
+   * Adapter timing commands (`ATAT`, `ATST`) for the first read on each of
+   * the group's modules in a burst, `null` or empty for none: an ECU behind
+   * such a gateway takes longer for its first answer than for the ones
+   * right after it. The module's own timing, else the plan's, is restored
+   * before its next read.
+   */
+  val firstReadSetup: List<String>? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): ObdGatedGroupMessage {
+      val groupId = pigeonVar_list[0] as String
+      val settleMs = pigeonVar_list[1] as Long
+      val recoverMs = pigeonVar_list[2] as Long
+      val maxOpenMs = pigeonVar_list[3] as Long
+      val firstReadSetup = pigeonVar_list[4] as List<String>?
+      return ObdGatedGroupMessage(groupId, settleMs, recoverMs, maxOpenMs, firstReadSetup)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      groupId,
+      settleMs,
+      recoverMs,
+      maxOpenMs,
+      firstReadSetup,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as ObdGatedGroupMessage
+    return ObdApiPigeonUtils.deepEquals(this.groupId, other.groupId) && ObdApiPigeonUtils.deepEquals(this.settleMs, other.settleMs) && ObdApiPigeonUtils.deepEquals(this.recoverMs, other.recoverMs) && ObdApiPigeonUtils.deepEquals(this.maxOpenMs, other.maxOpenMs) && ObdApiPigeonUtils.deepEquals(this.firstReadSetup, other.firstReadSetup)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.groupId)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.settleMs)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.recoverMs)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.maxOpenMs)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.firstReadSetup)
     return result
   }
 }
@@ -886,7 +995,9 @@ data class ObdPlanMessage (
   val resync: List<String>,
   val modules: List<ObdModuleMessage>,
   val steps: List<ObdStepMessage>,
-  val limits: ObdLimitsMessage
+  val limits: ObdLimitsMessage,
+  /** The gated module groups of the vehicle, `null` or empty for none. */
+  val gatedGroups: List<ObdGatedGroupMessage>? = null
 )
  {
   companion object {
@@ -899,7 +1010,8 @@ data class ObdPlanMessage (
       val modules = pigeonVar_list[5] as List<ObdModuleMessage>
       val steps = pigeonVar_list[6] as List<ObdStepMessage>
       val limits = pigeonVar_list[7] as ObdLimitsMessage
-      return ObdPlanMessage(planId, planVersion, formatVersion, init, resync, modules, steps, limits)
+      val gatedGroups = pigeonVar_list[8] as List<ObdGatedGroupMessage>?
+      return ObdPlanMessage(planId, planVersion, formatVersion, init, resync, modules, steps, limits, gatedGroups)
     }
   }
   fun toList(): List<Any?> {
@@ -912,6 +1024,7 @@ data class ObdPlanMessage (
       modules,
       steps,
       limits,
+      gatedGroups,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -922,7 +1035,7 @@ data class ObdPlanMessage (
       return true
     }
     val other = other as ObdPlanMessage
-    return ObdApiPigeonUtils.deepEquals(this.planId, other.planId) && ObdApiPigeonUtils.deepEquals(this.planVersion, other.planVersion) && ObdApiPigeonUtils.deepEquals(this.formatVersion, other.formatVersion) && ObdApiPigeonUtils.deepEquals(this.init, other.init) && ObdApiPigeonUtils.deepEquals(this.resync, other.resync) && ObdApiPigeonUtils.deepEquals(this.modules, other.modules) && ObdApiPigeonUtils.deepEquals(this.steps, other.steps) && ObdApiPigeonUtils.deepEquals(this.limits, other.limits)
+    return ObdApiPigeonUtils.deepEquals(this.planId, other.planId) && ObdApiPigeonUtils.deepEquals(this.planVersion, other.planVersion) && ObdApiPigeonUtils.deepEquals(this.formatVersion, other.formatVersion) && ObdApiPigeonUtils.deepEquals(this.init, other.init) && ObdApiPigeonUtils.deepEquals(this.resync, other.resync) && ObdApiPigeonUtils.deepEquals(this.modules, other.modules) && ObdApiPigeonUtils.deepEquals(this.steps, other.steps) && ObdApiPigeonUtils.deepEquals(this.limits, other.limits) && ObdApiPigeonUtils.deepEquals(this.gatedGroups, other.gatedGroups)
   }
 
   override fun hashCode(): Int {
@@ -935,6 +1048,7 @@ data class ObdPlanMessage (
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.modules)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.steps)
     result = 31 * result + ObdApiPigeonUtils.deepHash(this.limits)
+    result = 31 * result + ObdApiPigeonUtils.deepHash(this.gatedGroups)
     return result
   }
 }
@@ -1650,60 +1764,65 @@ private open class ObdApiPigeonCodec : StandardMessageCodec() {
       }
       142.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdStepMessage.fromList(it)
+          ObdGatedGroupMessage.fromList(it)
         }
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdLimitsMessage.fromList(it)
+          ObdStepMessage.fromList(it)
         }
       }
       144.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdPlanMessage.fromList(it)
+          ObdLimitsMessage.fromList(it)
         }
       }
       145.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdSignalExchangeMessage.fromList(it)
+          ObdPlanMessage.fromList(it)
         }
       }
       146.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdLiveStateMessage.fromList(it)
+          ObdSignalExchangeMessage.fromList(it)
         }
       }
       147.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingNotificationMessage.fromList(it)
+          ObdLiveStateMessage.fromList(it)
         }
       }
       148.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdBridgeConfigMessage.fromList(it)
+          ObdRecordingNotificationMessage.fromList(it)
         }
       }
       149.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingOptionsMessage.fromList(it)
+          ObdBridgeConfigMessage.fromList(it)
         }
       }
       150.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdStartRecordingRequest.fromList(it)
+          ObdRecordingOptionsMessage.fromList(it)
         }
       }
       151.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdRecordingStateMessage.fromList(it)
+          ObdStartRecordingRequest.fromList(it)
         }
       }
       152.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ObdCompanionStatusMessage.fromList(it)
+          ObdRecordingStateMessage.fromList(it)
         }
       }
       153.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ObdCompanionStatusMessage.fromList(it)
+        }
+      }
+      154.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           ObdAutoSessionMessage.fromList(it)
         }
@@ -1765,52 +1884,56 @@ private open class ObdApiPigeonCodec : StandardMessageCodec() {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is ObdStepMessage -> {
+      is ObdGatedGroupMessage -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is ObdLimitsMessage -> {
+      is ObdStepMessage -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is ObdPlanMessage -> {
+      is ObdLimitsMessage -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is ObdSignalExchangeMessage -> {
+      is ObdPlanMessage -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is ObdLiveStateMessage -> {
+      is ObdSignalExchangeMessage -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingNotificationMessage -> {
+      is ObdLiveStateMessage -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is ObdBridgeConfigMessage -> {
+      is ObdRecordingNotificationMessage -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingOptionsMessage -> {
+      is ObdBridgeConfigMessage -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is ObdStartRecordingRequest -> {
+      is ObdRecordingOptionsMessage -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is ObdRecordingStateMessage -> {
+      is ObdStartRecordingRequest -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is ObdCompanionStatusMessage -> {
+      is ObdRecordingStateMessage -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is ObdAutoSessionMessage -> {
+      is ObdCompanionStatusMessage -> {
         stream.write(153)
+        writeValue(stream, value.toList())
+      }
+      is ObdAutoSessionMessage -> {
+        stream.write(154)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)

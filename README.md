@@ -414,6 +414,70 @@ contain `runOnce` steps (every step of a batch already runs once);
 `ObdBridge` throws `ArgumentError` for both, and native refuses the same
 plans.
 
+## Modules the vehicle admits only while others are left alone
+
+Some gateways route requests to one set of ECUs only while another set is
+left alone: every request to the second set makes the first one deaf for a
+few seconds, and for much longer if it was in use at that moment or one of
+its own requests went unanswered. Read on a plain schedule, such ECUs answer
+by chance. Describe the relation to the plan and the poller reads them in
+bursts instead:
+
+```dart
+ObdPlanMessage(
+  // ...
+  modules: [
+    ObdModuleMessage(moduleId: 'tyres', protocol: 6, setup: tyresSetup, gatedGroupId: 'chassis'),
+    ObdModuleMessage(moduleId: 'brakes', protocol: 6, setup: brakesSetup, gatedGroupId: 'chassis'),
+    ObdModuleMessage(moduleId: 'motor', protocol: 7, setup: motorSetup, shutsGatedGroupIds: ['chassis']),
+    ObdModuleMessage(moduleId: 'gateway', protocol: 6, setup: gatewaySetup),
+  ],
+  gatedGroups: [
+    ObdGatedGroupMessage(
+      groupId: 'chassis',
+      settleMs: 6000,
+      recoverMs: 47000,
+      maxOpenMs: 4000,
+      firstReadSetup: ['ATAT0', 'ATST7D'],
+    ),
+  ],
+)
+```
+
+- A group has work while a recurring step of one of its modules is due or a
+  one-shot for one of them is queued. With work, the modules that shut the
+  group are held back, from `settleMs` before the group has recovered.
+  Other modules are read on.
+- `settleMs` after the last read on a shutting module the group is open and
+  its burst begins: its due steps and queued one-shots are read back to
+  back, ahead of everything else. A one-shot for the group goes ahead of
+  whatever else is queued, and one-shots for a group that is shut do not
+  hold up the ones queued behind them.
+- The burst ends after `maxOpenMs`, when the group has had no work for
+  300 ms (time for a host to queue the next batch on the last result), or
+  with a read on the group that drew no answer. From then on the group is
+  shut for `recoverMs`, counted again from the first read on a shutting
+  module, and the held modules are read again. Work that is left waits for
+  the next burst.
+- `firstReadSetup` (adapter timing only, `ATAT`/`ATST`) is sent before the
+  first read on each module of a burst and taken back before the next: the
+  first answer of an ECU behind such a gateway takes longer than the ones
+  right after it, and a read cut short counts as unanswered.
+
+What it costs: recurring steps of a shutting module, priority steps
+included, are late by up to `settleMs + maxOpenMs` around a burst, steps of
+other modules by up to `maxOpenMs`. A group whose ECUs do not answer at all
+(asleep) is tried once per `recoverMs`, each try holding the shutting
+modules for `settleMs`; quiet-module backoff applies to its recurring steps
+as to any other module.
+
+A module of an `enqueueOneShot` batch can name a group of the running plan;
+a name the plan does not have leaves it ungated. `ObdBridge` throws
+`ArgumentError` for a plan whose group ids are not distinct, whose times are
+negative, whose `firstReadSetup` holds anything but `ATAT`/`ATST`, or whose
+modules name unknown groups or shut their own; native refuses the same
+plans.
+
 ## Third-party licences
 
 The Nordic Android BLE Library (`no.nordicsemi.android:ble`) is

@@ -449,6 +449,8 @@ class ObdModuleMessage {
     required this.setup,
     this.readDeadlineMs,
     this.exemptFromQuietBackoff = false,
+    this.gatedGroupId,
+    this.shutsGatedGroupIds,
   });
 
   String moduleId;
@@ -476,6 +478,17 @@ class ObdModuleMessage {
   /// DATA answers.
   bool exemptFromQuietBackoff;
 
+  /// The [ObdGatedGroupMessage.groupId] of the gated group this module
+  /// belongs to, `null` for a module that can always be read. Names a group
+  /// of the plan; in an `enqueueOneShot` batch a name the running plan does
+  /// not have leaves the module ungated.
+  String? gatedGroupId;
+
+  /// The [ObdGatedGroupMessage.groupId] of every gated group a read on this
+  /// module shuts, `null` or empty for none. A module cannot shut the group
+  /// it belongs to.
+  List<String>? shutsGatedGroupIds;
+
   List<Object?> _toList() {
     return <Object?>[
       moduleId,
@@ -483,6 +496,8 @@ class ObdModuleMessage {
       setup,
       readDeadlineMs,
       exemptFromQuietBackoff,
+      gatedGroupId,
+      shutsGatedGroupIds,
     ];
   }
 
@@ -498,6 +513,8 @@ class ObdModuleMessage {
       setup: (result[2]! as List<Object?>).cast<String>(),
       readDeadlineMs: result[3] as int?,
       exemptFromQuietBackoff: result[4]! as bool,
+      gatedGroupId: result[5] as String?,
+      shutsGatedGroupIds: (result[6] as List<Object?>?)?.cast<String>(),
     );
   }
 
@@ -514,7 +531,99 @@ class ObdModuleMessage {
         _deepEquals(protocol, other.protocol) &&
         _deepEquals(setup, other.setup) &&
         _deepEquals(readDeadlineMs, other.readDeadlineMs) &&
-        _deepEquals(exemptFromQuietBackoff, other.exemptFromQuietBackoff);
+        _deepEquals(exemptFromQuietBackoff, other.exemptFromQuietBackoff) &&
+        _deepEquals(gatedGroupId, other.gatedGroupId) &&
+        _deepEquals(shutsGatedGroupIds, other.shutsGatedGroupIds);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+}
+
+/// Modules the vehicle lets a tester reach only while certain other modules
+/// are left alone. Observed on a gateway that drops requests to one set of
+/// ECUs for some seconds after every request to another set, and for much
+/// longer once such a request arrived while the first set was in use or a
+/// request to the first set went unanswered.
+///
+/// The poller reads the group's modules (those naming it as
+/// [ObdModuleMessage.gatedGroupId]) in bursts. As soon as one of their
+/// recurring steps is due or a one-shot for them is queued, and the group has
+/// recovered, the modules that shut it ([ObdModuleMessage.shutsGatedGroupIds])
+/// are held back. [settleMs] after the last read on one of those the group
+/// is open: its due steps and queued one-shots are read back to back, ahead
+/// of everything else, for at most [maxOpenMs]. The burst also ends when
+/// nothing is left to read for the group, or with a read on it that draws no
+/// answer. After that the group is shut for [recoverMs], counted from the
+/// end of the burst and again from the first read on a module that shuts it,
+/// and those modules are read again.
+///
+/// Recurring steps of a shutting module are late by up to
+/// [settleMs] + [maxOpenMs] while a burst is prepared and runs, priority
+/// steps included; steps of other modules by up to [maxOpenMs].
+class ObdGatedGroupMessage {
+  ObdGatedGroupMessage({
+    required this.groupId,
+    required this.settleMs,
+    required this.recoverMs,
+    required this.maxOpenMs,
+    this.firstReadSetup,
+  });
+
+  String groupId;
+
+  /// How long after the start of the last read on a module that shuts the
+  /// group its own modules answer again, milliseconds.
+  int settleMs;
+
+  /// How long the group stays unreachable once it was shut, milliseconds.
+  int recoverMs;
+
+  /// The longest one burst of reads on the group keeps everything else
+  /// waiting, milliseconds, counted from its first read.
+  int maxOpenMs;
+
+  /// Adapter timing commands (`ATAT`, `ATST`) for the first read on each of
+  /// the group's modules in a burst, `null` or empty for none: an ECU behind
+  /// such a gateway takes longer for its first answer than for the ones
+  /// right after it. The module's own timing, else the plan's, is restored
+  /// before its next read.
+  List<String>? firstReadSetup;
+
+  List<Object?> _toList() {
+    return <Object?>[groupId, settleMs, recoverMs, maxOpenMs, firstReadSetup];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static ObdGatedGroupMessage decode(Object result) {
+    result as List<Object?>;
+    return ObdGatedGroupMessage(
+      groupId: result[0]! as String,
+      settleMs: result[1]! as int,
+      recoverMs: result[2]! as int,
+      maxOpenMs: result[3]! as int,
+      firstReadSetup: (result[4] as List<Object?>?)?.cast<String>(),
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! ObdGatedGroupMessage || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(groupId, other.groupId) &&
+        _deepEquals(settleMs, other.settleMs) &&
+        _deepEquals(recoverMs, other.recoverMs) &&
+        _deepEquals(maxOpenMs, other.maxOpenMs) &&
+        _deepEquals(firstReadSetup, other.firstReadSetup);
   }
 
   @override
@@ -799,6 +908,7 @@ class ObdPlanMessage {
     required this.modules,
     required this.steps,
     required this.limits,
+    this.gatedGroups,
   });
 
   String planId;
@@ -817,6 +927,9 @@ class ObdPlanMessage {
 
   ObdLimitsMessage limits;
 
+  /// The gated module groups of the vehicle, `null` or empty for none.
+  List<ObdGatedGroupMessage>? gatedGroups;
+
   List<Object?> _toList() {
     return <Object?>[
       planId,
@@ -827,6 +940,7 @@ class ObdPlanMessage {
       modules,
       steps,
       limits,
+      gatedGroups,
     ];
   }
 
@@ -845,6 +959,7 @@ class ObdPlanMessage {
       modules: (result[5]! as List<Object?>).cast<ObdModuleMessage>(),
       steps: (result[6]! as List<Object?>).cast<ObdStepMessage>(),
       limits: result[7]! as ObdLimitsMessage,
+      gatedGroups: (result[8] as List<Object?>?)?.cast<ObdGatedGroupMessage>(),
     );
   }
 
@@ -864,7 +979,8 @@ class ObdPlanMessage {
         _deepEquals(resync, other.resync) &&
         _deepEquals(modules, other.modules) &&
         _deepEquals(steps, other.steps) &&
-        _deepEquals(limits, other.limits);
+        _deepEquals(limits, other.limits) &&
+        _deepEquals(gatedGroups, other.gatedGroups);
   }
 
   @override
@@ -1642,41 +1758,44 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is ObdModuleMessage) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is ObdStepMessage) {
+    } else if (value is ObdGatedGroupMessage) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is ObdLimitsMessage) {
+    } else if (value is ObdStepMessage) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is ObdPlanMessage) {
+    } else if (value is ObdLimitsMessage) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is ObdSignalExchangeMessage) {
+    } else if (value is ObdPlanMessage) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is ObdLiveStateMessage) {
+    } else if (value is ObdSignalExchangeMessage) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingNotificationMessage) {
+    } else if (value is ObdLiveStateMessage) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is ObdBridgeConfigMessage) {
+    } else if (value is ObdRecordingNotificationMessage) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingOptionsMessage) {
+    } else if (value is ObdBridgeConfigMessage) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is ObdStartRecordingRequest) {
+    } else if (value is ObdRecordingOptionsMessage) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is ObdRecordingStateMessage) {
+    } else if (value is ObdStartRecordingRequest) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is ObdCompanionStatusMessage) {
+    } else if (value is ObdRecordingStateMessage) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is ObdAutoSessionMessage) {
+    } else if (value is ObdCompanionStatusMessage) {
       buffer.putUint8(153);
+      writeValue(buffer, value.encode());
+    } else if (value is ObdAutoSessionMessage) {
+      buffer.putUint8(154);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1732,28 +1851,30 @@ class _PigeonCodec extends StandardMessageCodec {
       case 141:
         return ObdModuleMessage.decode(readValue(buffer)!);
       case 142:
-        return ObdStepMessage.decode(readValue(buffer)!);
+        return ObdGatedGroupMessage.decode(readValue(buffer)!);
       case 143:
-        return ObdLimitsMessage.decode(readValue(buffer)!);
+        return ObdStepMessage.decode(readValue(buffer)!);
       case 144:
-        return ObdPlanMessage.decode(readValue(buffer)!);
+        return ObdLimitsMessage.decode(readValue(buffer)!);
       case 145:
-        return ObdSignalExchangeMessage.decode(readValue(buffer)!);
+        return ObdPlanMessage.decode(readValue(buffer)!);
       case 146:
-        return ObdLiveStateMessage.decode(readValue(buffer)!);
+        return ObdSignalExchangeMessage.decode(readValue(buffer)!);
       case 147:
-        return ObdRecordingNotificationMessage.decode(readValue(buffer)!);
+        return ObdLiveStateMessage.decode(readValue(buffer)!);
       case 148:
-        return ObdBridgeConfigMessage.decode(readValue(buffer)!);
+        return ObdRecordingNotificationMessage.decode(readValue(buffer)!);
       case 149:
-        return ObdRecordingOptionsMessage.decode(readValue(buffer)!);
+        return ObdBridgeConfigMessage.decode(readValue(buffer)!);
       case 150:
-        return ObdStartRecordingRequest.decode(readValue(buffer)!);
+        return ObdRecordingOptionsMessage.decode(readValue(buffer)!);
       case 151:
-        return ObdRecordingStateMessage.decode(readValue(buffer)!);
+        return ObdStartRecordingRequest.decode(readValue(buffer)!);
       case 152:
-        return ObdCompanionStatusMessage.decode(readValue(buffer)!);
+        return ObdRecordingStateMessage.decode(readValue(buffer)!);
       case 153:
+        return ObdCompanionStatusMessage.decode(readValue(buffer)!);
+      case 154:
         return ObdAutoSessionMessage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);

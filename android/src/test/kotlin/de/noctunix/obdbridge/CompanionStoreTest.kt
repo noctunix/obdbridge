@@ -53,6 +53,26 @@ class CompanionStoreTest {
     }
 
     @Test
+    fun storedRequestRoundTripsItsGatedGroups() {
+        val plan = samplePlan().let { plan ->
+            plan.copy(
+                modules = listOf(
+                    plan.modules[0].copy(gatedGroupId = "chassis"),
+                    plan.modules[1].copy(shutsGatedGroupIds = listOf("chassis")),
+                ),
+                gatedGroups = listOf(
+                    ObdGatedGroupMessage("chassis", settleMs = 6_000, recoverMs = 46_000, maxOpenMs = 3_000, firstReadSetup = listOf("ATAT0", "ATST7D")),
+                    ObdGatedGroupMessage("body", settleMs = 1, recoverMs = 2, maxOpenMs = 3),
+                ),
+            )
+        }
+        val request = sampleRequest().copy(plan = plan)
+        CompanionStore(context).autoRecording = request
+
+        assertEquals(request, CompanionStore(context).autoRecording)
+    }
+
+    @Test
     fun storedRequestWithoutOptionalFieldsRoundTrips() {
         val plain = sampleRequest().copy(
             notification = null,

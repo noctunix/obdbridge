@@ -104,6 +104,8 @@ class ObdModuleMessage {
     required this.setup,
     this.readDeadlineMs,
     this.exemptFromQuietBackoff = false,
+    this.gatedGroupId,
+    this.shutsGatedGroupIds,
   });
 
   String moduleId;
@@ -129,6 +131,68 @@ class ObdModuleMessage {
   /// minutes would mostly miss. The idle-vehicle stop still counts its NO
   /// DATA answers.
   bool exemptFromQuietBackoff;
+
+  /// The [ObdGatedGroupMessage.groupId] of the gated group this module
+  /// belongs to, `null` for a module that can always be read. Names a group
+  /// of the plan; in an `enqueueOneShot` batch a name the running plan does
+  /// not have leaves the module ungated.
+  String? gatedGroupId;
+
+  /// The [ObdGatedGroupMessage.groupId] of every gated group a read on this
+  /// module shuts, `null` or empty for none. A module cannot shut the group
+  /// it belongs to.
+  List<String>? shutsGatedGroupIds;
+}
+
+/// Modules the vehicle lets a tester reach only while certain other modules
+/// are left alone. Observed on a gateway that drops requests to one set of
+/// ECUs for some seconds after every request to another set, and for much
+/// longer once such a request arrived while the first set was in use or a
+/// request to the first set went unanswered.
+///
+/// The poller reads the group's modules (those naming it as
+/// [ObdModuleMessage.gatedGroupId]) in bursts. As soon as one of their
+/// recurring steps is due or a one-shot for them is queued, and the group has
+/// recovered, the modules that shut it ([ObdModuleMessage.shutsGatedGroupIds])
+/// are held back. [settleMs] after the last read on one of those the group
+/// is open: its due steps and queued one-shots are read back to back, ahead
+/// of everything else, for at most [maxOpenMs]. The burst also ends when
+/// nothing is left to read for the group, or with a read on it that draws no
+/// answer. After that the group is shut for [recoverMs], counted from the
+/// end of the burst and again from the first read on a module that shuts it,
+/// and those modules are read again.
+///
+/// Recurring steps of a shutting module are late by up to
+/// [settleMs] + [maxOpenMs] while a burst is prepared and runs, priority
+/// steps included; steps of other modules by up to [maxOpenMs].
+class ObdGatedGroupMessage {
+  ObdGatedGroupMessage({
+    required this.groupId,
+    required this.settleMs,
+    required this.recoverMs,
+    required this.maxOpenMs,
+    this.firstReadSetup,
+  });
+
+  String groupId;
+
+  /// How long after the start of the last read on a module that shuts the
+  /// group its own modules answer again, milliseconds.
+  int settleMs;
+
+  /// How long the group stays unreachable once it was shut, milliseconds.
+  int recoverMs;
+
+  /// The longest one burst of reads on the group keeps everything else
+  /// waiting, milliseconds, counted from its first read.
+  int maxOpenMs;
+
+  /// Adapter timing commands (`ATAT`, `ATST`) for the first read on each of
+  /// the group's modules in a burst, `null` or empty for none: an ECU behind
+  /// such a gateway takes longer for its first answer than for the ones
+  /// right after it. The module's own timing, else the plan's, is restored
+  /// before its next read.
+  List<String>? firstReadSetup;
 }
 
 /// One vehicle-read step: the already-policy-checked command text plus the
@@ -292,6 +356,7 @@ class ObdPlanMessage {
     required this.modules,
     required this.steps,
     required this.limits,
+    this.gatedGroups,
   });
 
   String planId;
@@ -302,6 +367,9 @@ class ObdPlanMessage {
   List<ObdModuleMessage> modules;
   List<ObdStepMessage> steps;
   ObdLimitsMessage limits;
+
+  /// The gated module groups of the vehicle, `null` or empty for none.
+  List<ObdGatedGroupMessage>? gatedGroups;
 }
 
 /// Outcome of one step's most recently attempted execution.

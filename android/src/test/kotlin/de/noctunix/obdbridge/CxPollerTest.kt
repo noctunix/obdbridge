@@ -1111,6 +1111,7 @@ class CxPollerTest {
         quietModuleBackoffMs: Long = 0L,
         readDurationOf: (String) -> Long? = { null },
         replyOf: (String) -> String? = { null },
+        gatedGroups: List<ObdGatedGroupMessage> = emptyList(),
     ) {
         val clock = FakeClock()
         val transport = DelayedTransport(clock, readDurationMs = 100L, readDurationOf = readDurationOf, replyOf = replyOf)
@@ -1140,8 +1141,15 @@ class CxPollerTest {
                     reads.add(it.signalId to clock.now())
                     exchanges.add(it)
                 },
+                gatedGroups = gatedGroups,
             )
         }
+
+        /** When every read of [command] was written. */
+        fun issuedAt(command: String) = transport.readsUnderHeader.filter { it.first == command }.map { it.third }
+
+        /** When every read under [requestHeader] was written. */
+        fun issuedUnder(requestHeader: String) = transport.readsUnderHeader.filter { it.second == requestHeader }.map { it.third }
 
         val readOrder: List<String> get() = reads.map { it.first }
 
@@ -1854,6 +1862,7 @@ class CxPollerTest {
         configureResync: Boolean = false,
         timingDefaults: List<String> = CxPoller.timingAfterInit(emptyList()),
         sink: ((CxPollExchange) -> Unit)? = null,
+        gatedGroups: List<ObdGatedGroupMessage> = emptyList(),
     ): Pair<CxPoller, ScriptedTransport> {
         val transport = ScriptedTransport { command ->
             when {
@@ -1875,6 +1884,7 @@ class CxPollerTest {
             monotonicBaseNs = 0L,
             timingDefaults = timingDefaults,
             sink = sink,
+            gatedGroups = gatedGroups,
         )
         return poller to transport
     }
@@ -2919,5 +2929,171 @@ class CxPollerTest {
         val early = readsAtMs.filter { it.second < 30_000L }.map { it.first }
         assertEquals("one NO DATA already quiets a module with a single recurring step", 1, early.count { it == "sigA" })
         assertEquals(1, early.count { it == "dtc" })
+    }
+
+    private val chassis = ObdGatedGroupMessage(groupId = "chassis", settleMs = 6_000L, recoverMs = 46_000L, maxOpenMs = 3_000L)
+    private val gatedTyres = appModule("tyres", requestHeader = "70B", responseHeader = "775").copy(gatedGroupId = "chassis")
+    private val gatedBrakes = appModule("brakes", requestHeader = "713", responseHeader = "77D").copy(gatedGroupId = "chassis")
+    private val shutter = appModule("motor", requestHeader = "7E0", responseHeader = "7E8").copy(shutsGatedGroupIds = listOf("chassis"))
+    private val bystander = appModule("gateway", requestHeader = "710", responseHeader = "77A")
+
+    /** A run with a gated step every minute next to a shutting and a bystander step every
+     * second. */
+    private fun gatedRun(
+        group: ObdGatedGroupMessage = chassis,
+        gatedIntervalMs: Long = 60_000L,
+        replyOf: (String) -> String? = { null },
+    ) = EcuRun(listOf(gatedTyres, gatedBrakes, shutter, bystander), gatedGroups = listOf(group), replyOf = replyOf).also {
+        it.poller.start(
+            listOf(
+                stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = gatedIntervalMs),
+                stepOn(shutter, "speed", 0xF40D, intervalMs = 1_000L),
+                stepOn(bystander, "energy", 0x2AB8, intervalMs = 1_000L),
+            ),
+        )
+    }
+
+    @Test
+    fun aGatedStepIsReadOnlyOnceTheModuleThatShutsItsGroupHasSettledAndOtherModulesAreReadOn() {
+        val run = gatedRun()
+        run.driveUntil(70_000L)
+
+        val tyre = run.issuedAt("2218A0")
+        assertEquals("never shut at start, the group is read first; then once per interval", 2, tyre.size)
+        assertEquals(0L, tyre[0])
+        val lastShutting = run.issuedUnder("7E0").last { it < tyre[1] }
+        assertTrue("due at 60 s, read ${tyre[1] - lastShutting} ms after the last shutting read", tyre[1] - lastShutting >= 6_000L)
+        assertTrue("the step is not held longer than the settle time, read at ${tyre[1]}", tyre[1] <= 60_000L + 6_000L + 200L)
+        val bystanderMeanwhile = run.issuedUnder("710").count { it in lastShutting..tyre[1] }
+        assertTrue("the bystander keeps its cadence while the group settles, $bystanderMeanwhile reads", bystanderMeanwhile >= 5)
+        val resumed = run.issuedUnder("7E0").first { it > tyre[1] }
+        assertTrue("the shutting module is read again ${resumed - tyre[1]} ms after the burst", resumed - tyre[1] <= 100L + CxPoller.BURST_LINGER_MS + 200L)
+    }
+
+    @Test
+    fun aGroupIsNotReadAgainBeforeItHasRecoveredFromTheFirstShuttingReadAfterItsBurst() {
+        val run = gatedRun()
+        run.driveUntil(5_000L)
+        val shutAt = run.issuedUnder("7E0").first()
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(gatedTyres, "slot", 0x18A1)))
+        run.driveUntil(60_000L)
+
+        val slot = run.issuedAt("2218A1").single()
+        assertTrue("read at $slot, shut at $shutAt", slot >= shutAt + 46_000L)
+        val lastShutting = run.issuedUnder("7E0").last { it < slot }
+        assertTrue("read ${slot - lastShutting} ms after the last shutting read", slot - lastShutting >= 6_000L)
+        assertTrue("held no longer than needed, read at $slot", slot <= shutAt + 46_000L + 300L)
+    }
+
+    @Test
+    fun aGatedReadWithoutAnAnswerShutsItsGroupForTheRecoveryTime() {
+        val run = gatedRun(gatedIntervalMs = 10_000L, replyOf = { if (it == "2218A0") "NO DATA" else null })
+        run.driveUntil(100_000L)
+
+        val tyre = run.issuedAt("2218A0")
+        assertEquals("one attempt per recovery time, not per interval: $tyre", 3, tyre.size)
+        assertTrue(tyre.zipWithNext().all { (a, b) -> b - a >= 46_000L })
+        val shutting = run.issuedUnder("7E0")
+        assertTrue("the shutting module is read right after the failed attempt", shutting.first() <= 300L)
+        assertEquals("and held back only while the group settles", 2, shutting.zipWithNext().count { (a, b) -> b - a >= 6_000L })
+    }
+
+    @Test
+    fun aBurstEndsAfterItsLongestTimeAndTheRestWaitsForTheNextOne() {
+        val run = gatedRun()
+        run.poller.enqueueOneShot(emptyList(), (0 until 60).map { oneShotOn(gatedBrakes, "brake$it", 0x0300 + it) })
+        run.driveUntil(120_000L)
+
+        val brakes = run.issuedUnder("713")
+        assertEquals(60, brakes.size)
+        val bursts = brakes.fold(mutableListOf<MutableList<Long>>()) { acc, at ->
+            if (acc.isEmpty() || at - acc.last().last() > 1_000L) acc.add(mutableListOf(at)) else acc.last().add(at)
+            acc
+        }
+        assertEquals("thirty reads of 100 ms fit a burst, the first one shares it with the tyre step", listOf(29, 30, 1), bursts.map { it.size })
+        assertTrue("no burst outlasts its longest time", bursts.all { it.last() - it.first() <= 3_000L })
+        assertTrue("every burst waits for the recovery", bursts.zipWithNext().all { (a, b) -> b.first() - a.last() >= 46_000L })
+        val speedGaps = run.timesOf("speed").zipWithNext { a, b -> b - a }
+        assertTrue("the shutting step waits for settling and one burst at most: ${speedGaps.max()}", speedGaps.max() <= 6_000L + 3_000L + 1_500L)
+        val energyGaps = run.timesOf("energy").zipWithNext { a, b -> b - a }
+        assertTrue("a bystander waits for one burst at most: ${energyGaps.max()}", energyGaps.max() <= 3_000L + 1_500L)
+    }
+
+    @Test
+    fun oneShotsForAShutGroupDoNotHoldUpTheOnesQueuedBehindThem() {
+        val run = gatedRun()
+        run.driveUntil(2_000L)
+        run.poller.enqueueOneShot(
+            emptyList(),
+            (0 until 3).map { oneShotOn(gatedBrakes, "brake$it", 0x0300 + it) } + (0 until 5).map { oneShotOn(bystander, "scan$it", 0x1000 + it) },
+        )
+        run.driveUntil(4_000L)
+
+        assertEquals(5, run.reads.count { it.first.startsWith("scan") })
+        assertEquals(0, run.reads.count { it.first.startsWith("brake") })
+        run.driveUntil(60_000L)
+        assertEquals(listOf("brake0", "brake1", "brake2"), run.readOrder.filter { it.startsWith("brake") })
+    }
+
+    @Test
+    fun aOneShotQueuedRightAfterTheLastReadOfABurstStillBelongsToIt() {
+        val run = gatedRun()
+        run.driveUntilReads(1)
+        run.clock.advanceTo(run.clock.now() + CxPoller.BURST_LINGER_MS - 100L)
+        run.poller.enqueueOneShot(emptyList(), listOf(oneShotOn(gatedTyres, "slot", 0x18A1)))
+        run.driveUntil(2_000L)
+
+        val slot = run.issuedAt("2218A1").single()
+        assertTrue("read within the burst, at $slot", slot <= 100L + CxPoller.BURST_LINGER_MS)
+        assertTrue("no shutting read before it", run.issuedUnder("7E0").none { it < slot })
+    }
+
+    @Test
+    fun aOneShotBatchModuleCanJoinAGatedGroupOfThePlan() {
+        val run = gatedRun()
+        run.driveUntil(2_000L)
+        val steering = appModule("steering", requestHeader = "712", responseHeader = "77C").copy(gatedGroupId = "chassis")
+        run.poller.enqueueOneShot(listOf(steering), listOf(oneShotOn(steering, "angle", 0x0400)))
+        run.driveUntil(60_000L)
+
+        val angle = run.issuedAt("220400").single()
+        assertTrue("read at $angle", angle >= 46_000L)
+    }
+
+    @Test
+    fun theFirstReadOnEachModuleOfABurstGetsTheGroupsTimingAndTheNextOneTheUsualTimingBack() {
+        val clock = FakeClock()
+        val group = chassis.copy(firstReadSetup = listOf("ATAT0", "ATST7D"))
+        val (poller, transport) = setupTrackingPoller(
+            listOf(gatedTyres, gatedBrakes),
+            clock,
+            timingDefaults = CxPoller.timingAfterInit(listOf("ATZ", "ATST19")),
+            gatedGroups = listOf(group),
+        )
+
+        poller.start(
+            listOf(
+                stepOn(gatedTyres, "slot0", 0x18A0, intervalMs = 600_000L),
+                stepOn(gatedTyres, "slot1", 0x18A1, intervalMs = 600_000L),
+                stepOn(gatedBrakes, "brake", 0x0300, intervalMs = 600_001L),
+            ),
+        )
+        drive(clock, until = { "220300" in transport.writes })
+
+        assertEquals(
+            appModuleSetup("70B", "775") + listOf("ATAT0", "ATST7D", "2218A0", "ATAT1", "ATST19", "2218A1") +
+                listOf("ATSH713", "ATCRA77D", "ATFCSH713", "ATAT0", "ATST7D", "220300"),
+            transport.writes,
+        )
+    }
+
+    @Test
+    fun aPlanWithoutGatedGroupsIgnoresTheGroupNamesOfItsModules() {
+        val run = EcuRun(listOf(gatedTyres, shutter))
+        run.poller.start(listOf(stepOn(gatedTyres, "tyre", 0x18A0, intervalMs = 1_000L), stepOn(shutter, "speed", 0xF40D, intervalMs = 1_000L)))
+        run.driveUntil(5_000L)
+
+        assertTrue(run.timesOf("tyre").size >= 5)
+        assertTrue(run.timesOf("speed").size >= 5)
     }
 }

@@ -17,6 +17,7 @@ export 'src/obdbridge_api.g.dart'
         ObdCompanionStatusMessage,
         ObdConsecutiveFailuresPolicyMessage,
         ObdEventsApi,
+        ObdGatedGroupMessage,
         ObdLimitsMessage,
         ObdLinkFailureMessage,
         ObdLinkStateMessage,

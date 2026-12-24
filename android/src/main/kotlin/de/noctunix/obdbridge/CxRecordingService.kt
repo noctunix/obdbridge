@@ -428,6 +428,7 @@ class CxRecordingService : Service() {
             quietModuleBackoffMs = plan.limits.quietModuleBackoffMs,
             timingDefaults = CxPoller.timingAfterInit(plan.init),
             runOnceLedger = runOnceLedger,
+            gatedGroups = plan.gatedGroups.orEmpty(),
             onConsecutiveFailuresExceeded = { stopped -> onConsecutiveFailuresExceeded(obd, stopped) },
             onIdleVehicleDetected = {
                 endRecordingInternal(CxRecordingPhase.STOPPED, "vehicle idle, no data on any signal", ObdAutoSessionEndCauseMessage.VEHICLE_IDLE)

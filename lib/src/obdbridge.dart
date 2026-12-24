@@ -81,7 +81,11 @@ class ObdBridge {
   /// [ObdBridgeCommandRejectedException] without calling native at all if
   /// any is rejected, and [ArgumentError] if a step's
   /// [ObdStepMessage.followUpOf] does not name a step of [plan] that is not
-  /// itself a follow-up, or a follow-up is also [ObdStepMessage.runOnce].
+  /// itself a follow-up, a follow-up is also [ObdStepMessage.runOnce], or
+  /// the plan's gated groups are inconsistent: ids not distinct, a negative
+  /// time, an [ObdGatedGroupMessage.firstReadSetup] command other than
+  /// `ATAT`/`ATST`, or a module naming a group the plan does not have or
+  /// shutting the group it belongs to.
   Future<bool> startLive(ObdPlanMessage plan) {
     _checkPlan(plan);
     return _native.startLive(plan);
@@ -92,9 +96,10 @@ class ObdBridge {
   Future<ObdLiveStateMessage> liveState(List<String> signalIds) =>
       _native.liveState(signalIds);
 
-  /// Checks every command and follow-up link [request.plan] carries exactly
-  /// like [startLive]; throws [ObdBridgeCommandRejectedException] or
-  /// [ArgumentError] without calling native at all if any is rejected.
+  /// Checks every command, follow-up link and gated group [request.plan]
+  /// carries exactly like [startLive]; throws
+  /// [ObdBridgeCommandRejectedException] or [ArgumentError] without calling
+  /// native at all if any is rejected.
   Future<bool> startRecording(ObdStartRecordingRequest request) {
     _checkPlan(request.plan);
     return _native.startRecording(request);
@@ -150,7 +155,8 @@ class ObdBridge {
   ///
   /// Throws [ArgumentError] if a step's [ObdStepMessage.followUpOf] does not
   /// name a step of the plan that is not itself a follow-up, if a follow-up is
-  /// also [ObdStepMessage.runOnce], or if [request.bufferFilePath] does not
+  /// also [ObdStepMessage.runOnce], if the plan's gated groups are
+  /// inconsistent (see [startLive]), or if [request.bufferFilePath] does not
   /// contain `{sessionId}`: native mints a new session id per start, and a fixed path
   /// would make every trip append to the same buffer.
   Future<void> setAutoRecording(ObdStartRecordingRequest? request) {
@@ -184,13 +190,78 @@ class ObdBridge {
       _native.acknowledgeImported(sessionId, lastSequence);
 
   void _checkPlan(ObdPlanMessage plan) {
+    final gatedGroups = plan.gatedGroups ?? const <ObdGatedGroupMessage>[];
     _checkCommands([
       ...plan.init,
       ...plan.resync,
       ...plan.modules.expand((module) => module.setup),
       ...plan.steps.map((step) => step.command),
+      ...gatedGroups.expand((group) => group.firstReadSetup ?? const []),
     ]);
     _checkFollowUps(plan.steps);
+    _checkGatedGroups(gatedGroups, plan.modules);
+  }
+
+  /// Throws [ArgumentError] unless [groups] have distinct ids, no negative
+  /// time and only `ATAT`/`ATST` commands as
+  /// [ObdGatedGroupMessage.firstReadSetup], and every module of [modules]
+  /// names only groups of [groups] and does not shut the one it belongs to.
+  void _checkGatedGroups(
+    List<ObdGatedGroupMessage> groups,
+    List<ObdModuleMessage> modules,
+  ) {
+    final ids = <String>{};
+    for (final group in groups) {
+      if (!ids.add(group.groupId)) {
+        throw ArgumentError.value(
+          group.groupId,
+          'gatedGroups',
+          'gated group ids are not distinct',
+        );
+      }
+      if (group.settleMs < 0 || group.recoverMs < 0 || group.maxOpenMs < 0) {
+        throw ArgumentError.value(
+          group.groupId,
+          'gatedGroups',
+          'a gated group has a negative time',
+        );
+      }
+      for (final command in group.firstReadSetup ?? const <String>[]) {
+        if (!command.startsWith('ATAT') && !command.startsWith('ATST')) {
+          throw ArgumentError.value(
+            command,
+            'firstReadSetup',
+            'gated group ${group.groupId} takes only ATAT and ATST commands',
+          );
+        }
+      }
+    }
+    for (final module in modules) {
+      final own = module.gatedGroupId;
+      if (own != null && !ids.contains(own)) {
+        throw ArgumentError.value(
+          own,
+          'gatedGroupId',
+          'module ${module.moduleId} belongs to an unknown gated group',
+        );
+      }
+      for (final shut in module.shutsGatedGroupIds ?? const <String>[]) {
+        if (!ids.contains(shut)) {
+          throw ArgumentError.value(
+            shut,
+            'shutsGatedGroupIds',
+            'module ${module.moduleId} shuts an unknown gated group',
+          );
+        }
+        if (shut == own) {
+          throw ArgumentError.value(
+            shut,
+            'shutsGatedGroupIds',
+            'module ${module.moduleId} shuts its own gated group',
+          );
+        }
+      }
+    }
   }
 
   /// Throws [ArgumentError] unless every [ObdStepMessage.followUpOf] in

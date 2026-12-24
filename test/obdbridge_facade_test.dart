@@ -138,6 +138,7 @@ ObdPlanMessage _plan({
   List<String> resync = const [],
   List<ObdModuleMessage> modules = const [],
   List<ObdStepMessage> steps = const [],
+  List<ObdGatedGroupMessage>? gatedGroups,
 }) => ObdPlanMessage(
   planId: 'p',
   planVersion: 1,
@@ -147,6 +148,7 @@ ObdPlanMessage _plan({
   modules: modules,
   steps: steps,
   limits: _limits(),
+  gatedGroups: gatedGroups,
 );
 
 ObdRecordingOptionsMessage _options() => ObdRecordingOptionsMessage();
@@ -469,6 +471,7 @@ void main() {
 
   _followUpGroup();
   _runOnceGroup();
+  _gatedGroupsGroup();
 }
 
 void _followUpGroup() {
@@ -669,6 +672,161 @@ void _runOnceGroup() {
       expect(ObdStepMessage.decode(step.encode()), step);
       expect(ObdStepMessage.decode(step.encode()).runOnce, isTrue);
       expect(ObdStepMessage.decode(_step('2218A0').encode()).runOnce, isFalse);
+    });
+  });
+}
+
+void _gatedGroupsGroup() {
+  group('gated groups', () {
+    late _FakeNativeObdApi fake;
+    late ObdBridge bridge;
+
+    ObdGatedGroupMessage gatedGroup({
+      String groupId = 'chassis',
+      int recoverMs = 46000,
+      List<String>? firstReadSetup,
+    }) => ObdGatedGroupMessage(
+      groupId: groupId,
+      settleMs: 6000,
+      recoverMs: recoverMs,
+      maxOpenMs: 3000,
+      firstReadSetup: firstReadSetup,
+    );
+
+    ObdModuleMessage module(
+      String moduleId, {
+      String? gatedGroupId,
+      List<String>? shuts,
+    }) => ObdModuleMessage(
+      moduleId: moduleId,
+      protocol: 6,
+      setup: const ['ATSP6'],
+      gatedGroupId: gatedGroupId,
+      shutsGatedGroupIds: shuts,
+    );
+
+    setUp(() {
+      fake = _FakeNativeObdApi();
+      bridge = ObdBridge(_AllowAllPolicy(), nativeApi: fake);
+    });
+
+    test('a consistent plan passes through unchanged', () async {
+      final plan = _plan(
+        modules: [
+          module('tyres', gatedGroupId: 'chassis'),
+          module('motor', shuts: ['chassis']),
+        ],
+        gatedGroups: [
+          gatedGroup(firstReadSetup: ['ATAT0', 'ATST7D']),
+        ],
+      );
+
+      expect(await bridge.startLive(plan), isTrue);
+      expect(fake.lastStartLivePlan, same(plan));
+    });
+
+    test('rejects a module of a group the plan does not have', () {
+      expect(
+        () => bridge.startLive(
+          _plan(modules: [module('tyres', gatedGroupId: 'chassis')]),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => bridge.startLive(
+          _plan(
+            modules: [
+              module('motor', shuts: ['body']),
+            ],
+            gatedGroups: [gatedGroup()],
+          ),
+        ),
+        throwsArgumentError,
+      );
+      expect(fake.lastStartLivePlan, isNull);
+    });
+
+    test('rejects a module that shuts its own group', () {
+      expect(
+        () => bridge.startLive(
+          _plan(
+            modules: [
+              module('tyres', gatedGroupId: 'chassis', shuts: ['chassis']),
+            ],
+            gatedGroups: [gatedGroup()],
+          ),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('rejects duplicate group ids and negative times', () {
+      expect(
+        () => bridge.startLive(
+          _plan(gatedGroups: [gatedGroup(), gatedGroup()]),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => bridge.startLive(
+          _plan(gatedGroups: [gatedGroup(recoverMs: -1)]),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('first read setup takes adapter timing only', () {
+      expect(
+        () => bridge.startLive(
+          _plan(
+            gatedGroups: [
+              gatedGroup(firstReadSetup: ['ATST7D', 'ATSH713']),
+            ],
+          ),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('first read setup passes the guards like any other command', () {
+      final exception = _expectRejection(
+        () => bridge.startLive(
+          _plan(
+            gatedGroups: [
+              gatedGroup(firstReadSetup: ['atst7d']),
+            ],
+          ),
+        ),
+      );
+      expect(exception.rejectedCommands, ['atst7d']);
+    });
+
+    test('a one-shot batch module may name any group', () async {
+      await bridge.enqueueOneShot(
+        [module('brakes', gatedGroupId: 'chassis')],
+        [_step('220300')],
+      );
+
+      expect(fake.lastEnqueuedModules?.single.gatedGroupId, 'chassis');
+    });
+
+    test('the fields survive the channel encoding', () {
+      final plan = _plan(
+        modules: [
+          module('tyres', gatedGroupId: 'chassis'),
+          module('motor', shuts: ['chassis']),
+          module('gateway'),
+        ],
+        gatedGroups: [
+          gatedGroup(firstReadSetup: ['ATAT0', 'ATST7D']),
+        ],
+      );
+
+      final decoded = ObdPlanMessage.decode(plan.encode());
+      expect(decoded, plan);
+      expect(decoded.modules[2].gatedGroupId, isNull);
+      expect(decoded.modules[2].shutsGatedGroupIds, isNull);
+      expect(ObdPlanMessage.decode(_plan().encode()).gatedGroups, isNull);
     });
   });
 }

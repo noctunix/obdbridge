@@ -383,7 +383,7 @@ internal constructor(
     override fun linkState(): ObdLinkStateMessage = toLinkStateMessage(bleClient.currentState())
 
     override fun startLive(plan: ObdPlanMessage, callback: (Result<Boolean>) -> Unit) {
-        followUpProblem(plan.steps)?.let {
+        planProblem(plan)?.let {
             callback(Result.failure(IllegalArgumentException(it)))
             return
         }
@@ -441,6 +441,7 @@ internal constructor(
                 lastQueryAtMsProvider = { current.lastLiveStateQueryAtMs },
                 onOrphaned = { onPollerOrphaned(current) },
                 timingDefaults = CxPoller.timingAfterInit(plan.init),
+                gatedGroups = plan.gatedGroups.orEmpty(),
             )
             current.poller = poller
             current.startingLive = false
@@ -587,7 +588,7 @@ internal constructor(
         companion?.setPresenceObservation(enabled) ?: UNSUPPORTED_COMPANION_STATUS
 
     override fun setAutoRecording(request: ObdStartRecordingRequest?) {
-        val problem = request?.let { followUpProblem(it.plan.steps) }
+        val problem = request?.let { planProblem(it.plan) }
         require(problem == null) { problem.orEmpty() }
         companion?.setAutoRecording(request)
     }
@@ -728,7 +729,7 @@ internal constructor(
         synchronized(recordingStartLock) { pendingRecordingRequest }
 
     override fun startRecording(request: ObdStartRecordingRequest, callback: (Result<Boolean>) -> Unit) {
-        followUpProblem(request.plan.steps)?.let {
+        planProblem(request.plan)?.let {
             callback(Result.failure(IllegalArgumentException(it)))
             return
         }

@@ -400,6 +400,7 @@ internal object CompanionJson {
         put("modules", JSONArray(plan.modules.map(::encodeModule)))
         put("steps", JSONArray(plan.steps.map(::encodeStep)))
         put("limits", encodeLimits(plan.limits))
+        plan.gatedGroups?.takeIf { it.isNotEmpty() }?.let { put("gatedGroups", JSONArray(it.map(::encodeGatedGroup))) }
     }
 
     private fun decodePlan(json: JSONObject) = ObdPlanMessage(
@@ -411,6 +412,23 @@ internal object CompanionJson {
         modules = objects(json.getJSONArray("modules")).map(::decodeModule),
         steps = objects(json.getJSONArray("steps")).map(::decodeStep),
         limits = decodeLimits(json.getJSONObject("limits")),
+        gatedGroups = json.optJSONArray("gatedGroups")?.let { objects(it).map(::decodeGatedGroup) },
+    )
+
+    private fun encodeGatedGroup(group: ObdGatedGroupMessage) = JSONObject().apply {
+        put("groupId", group.groupId)
+        put("settleMs", group.settleMs)
+        put("recoverMs", group.recoverMs)
+        put("maxOpenMs", group.maxOpenMs)
+        group.firstReadSetup?.let { put("firstReadSetup", JSONArray(it)) }
+    }
+
+    private fun decodeGatedGroup(json: JSONObject) = ObdGatedGroupMessage(
+        groupId = json.getString("groupId"),
+        settleMs = json.getLong("settleMs"),
+        recoverMs = json.getLong("recoverMs"),
+        maxOpenMs = json.getLong("maxOpenMs"),
+        firstReadSetup = json.optJSONArray("firstReadSetup")?.let(::strings),
     )
 
     private fun encodeModule(module: ObdModuleMessage) = JSONObject().apply {
@@ -419,6 +437,8 @@ internal object CompanionJson {
         put("setup", JSONArray(module.setup))
         module.readDeadlineMs?.let { put("readDeadlineMs", it) }
         if (module.exemptFromQuietBackoff) put("exemptFromQuietBackoff", true)
+        module.gatedGroupId?.let { put("gatedGroupId", it) }
+        module.shutsGatedGroupIds?.takeIf { it.isNotEmpty() }?.let { put("shutsGatedGroupIds", JSONArray(it)) }
     }
 
     private fun decodeModule(json: JSONObject) = ObdModuleMessage(
@@ -427,6 +447,8 @@ internal object CompanionJson {
         setup = strings(json.getJSONArray("setup")),
         readDeadlineMs = if (json.has("readDeadlineMs")) json.getLong("readDeadlineMs") else null,
         exemptFromQuietBackoff = json.optBoolean("exemptFromQuietBackoff", false),
+        gatedGroupId = if (json.has("gatedGroupId")) json.getString("gatedGroupId") else null,
+        shutsGatedGroupIds = json.optJSONArray("shutsGatedGroupIds")?.let(::strings),
     )
 
     private fun encodeStep(step: ObdStepMessage) = JSONObject().apply {
